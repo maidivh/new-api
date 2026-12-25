@@ -51,6 +51,7 @@ type TaskAdaptor struct {
 	plugin          *pluginruntime.LoadedPlugin
 	info            *relaycommon.RelayInfo
 	estimating      bool
+	estimateAuth    *estimateAuth
 	settingsPreview dto.ChannelSettingsPreview
 	submit          *requestDescriptor
 	routeRequest    *pluginruntime.RouteRequestContext
@@ -1410,6 +1411,15 @@ func (a *TaskAdaptor) applyUpstreamCredentials(ctx map[string]any, channelType i
 			data = pluginruntime.RawJSON(credential.Data)
 		}
 		ctx["credential"] = data
+		return nil
+	}
+	if a.estimating && !staticTaskAuth(a.plugin.Meta.Auth) {
+		snapshot := a.estimateAuth
+		if snapshot == nil || snapshot.key != key || snapshot.proxy != proxy {
+			return errors.New("no matching task pricing credential")
+		}
+		ctx["auth"] = snapshot.entry.hookFields()
+		ctx["authHeader"] = snapshot.entry.header
 		return nil
 	}
 	auth, err := resolveAuth(a.plugin.Meta.Auth, key, proxy)

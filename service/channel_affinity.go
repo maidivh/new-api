@@ -3,6 +3,7 @@ package service
 import (
 	"hash/fnv"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 
 const (
 	ginKeyChannelAffinityCacheKey    = "channel_affinity_cache_key"
+	ginKeyChannelAffinityCleared     = "channel_affinity_cleared"
 	ginKeyChannelAffinityTTLSeconds  = "channel_affinity_ttl_seconds"
 	ginKeyChannelAffinityMeta        = "channel_affinity_meta"
 	ginKeyChannelAffinityLogInfo     = "channel_affinity_log_info"
@@ -593,6 +595,11 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 			return 0, false
 		}
 		cache := getChannelAffinityCache()
+		if common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) {
+			if cleared := c.GetStringSlice(ginKeyChannelAffinityCleared); len(cleared) > 0 && slices.Contains(cleared, cache.FullKey(cacheKeySuffix)) {
+				return 0, false
+			}
+		}
 		channelID, found, err := cache.Get(cacheKeySuffix)
 		if err != nil {
 			common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", cacheKeyFull, err))
@@ -625,11 +632,18 @@ func ShouldSkipRetryAfterChannelAffinityFailure(c *gin.Context) bool {
 }
 
 func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
-	if c == nil || common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) {
+	if c == nil {
 		return false
 	}
 	cacheKey, _, ok := getChannelAffinityContext(c)
 	if !ok || cacheKey == "" {
+		return false
+	}
+	if common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) {
+		// A plugin may retry selection with its canonical model. Simulate
+		// the eviction for this request only, retaining all shared bindings.
+		c.Set(ginKeyChannelAffinityCleared, append(c.GetStringSlice(ginKeyChannelAffinityCleared), cacheKey))
+		c.Set(ginKeyChannelAffinitySkipRetry, false)
 		return false
 	}
 

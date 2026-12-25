@@ -260,6 +260,22 @@ func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	require.Equal(t, "request_header", meta.KeySourceType)
 	require.Equal(t, "X-Affinity-Key", meta.KeySourceKey)
 	require.Equal(t, buildChannelAffinityKeyHint(affinityValue), meta.KeyHint)
+
+	// An estimate clears only the current binding for subsequent selections.
+	otherKey := buildChannelAffinityCacheKeySuffix(rule, "gpt-4", "default", affinityValue)
+	require.NoError(t, cache.SetWithTTL(otherKey, 9529, time.Minute))
+	t.Cleanup(func() { _, _ = cache.DeleteMany([]string{otherKey}) })
+	common.SetContextKey(ctx, constant.ContextKeyRequestEstimate, true)
+	assert.False(t, ClearCurrentChannelAffinityCache(ctx))
+	id, found := GetPreferredChannelByAffinity(ctx, "gpt-4", "default")
+	require.True(t, found)
+	assert.Equal(t, 9529, id)
+	_, found = GetPreferredChannelByAffinity(ctx, "gpt-5", "default")
+	assert.False(t, found)
+	stored, found, err := cache.Get(cacheKeySuffix)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, 9528, stored)
 }
 
 func TestClearCurrentChannelAffinityCache(t *testing.T) {

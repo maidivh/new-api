@@ -63,7 +63,12 @@ func TestOAuth2JWTContextDoesNotExposeServiceAccountKey(t *testing.T) {
 export const meta = {apiVersion:1,key:"oauth-probe",name:"OAuth",version:"1.0.0",author:{name:"Test"},models:["m"],fetchMode:"per_task",auth:{type:"oauth2_jwt"}};
 export function buildSubmitRequest(ctx) {
   if (ctx.apiKey !== undefined) throw new Error("raw key exposed");
+  if (ctx.auth.projectId !== "project") throw new Error("wrong project");
   return {url:ctx.baseUrl+"/submit",headers:{Authorization:ctx.authHeader}};
+}
+export function extractUsage(ctx) {
+  if (ctx.apiKey !== undefined || ctx.authHeader !== "Bearer access-token" || ctx.auth.projectId !== "project") throw new Error("wrong credentials");
+  return {units: 3};
 }
 export function parseSubmitResponse(){return {taskId:"1"}}
 export function buildQueryRequest(){return {url:"https://example.com"}}
@@ -85,6 +90,40 @@ export function parseTaskResult(){return {status:"SUCCESS"}}
 	req := httptest.NewRequest(http.MethodPost, "https://provider.example/submit", nil)
 	require.NoError(t, adaptor.BuildRequestHeader(c, req, info))
 	assert.Equal(t, "Bearer access-token", req.Header.Get("Authorization"))
+	require.Equal(t, 1, exchanges)
+
+	common.SetContextKey(c, constant.ContextKeyRequestEstimate, true)
+	quote := New(plugin)
+	quote.Init(info)
+	require.Nil(t, quote.ValidateRequestAndSetAction(c, info))
+	// Expiry or replacement in the shared cache between the build and usage
+	// hooks must not cause an exchange or change an in-flight quote.
+	cacheKey := string(credentials) + "\x00"
+	expired := cachedAuth{header: "Bearer expired", projectID: "old", expiresAt: time.Now().Add(-time.Second)}
+	pluginAuthCache.Store(cacheKey, expired)
+	ratios, err := quote.EstimateBillingValidated(c, info)
+	require.NoError(t, err)
+	assert.Equal(t, 3.0, ratios["units"])
+	assert.Equal(t, 1, exchanges)
+
+	cold := New(plugin)
+	cold.Init(info)
+	taskErr := cold.ValidateRequestAndSetAction(c, info)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "task request cannot be estimated", taskErr.Message)
+	stored, _ := pluginAuthCache.Load(cacheKey)
+	assert.Equal(t, expired, stored)
+
+	// A quote cannot borrow another proxy's token or another service account's.
+	pluginAuthCache.Store(cacheKey, cachedAuth{header: "Bearer access-token", projectID: "project", expiresAt: time.Now().Add(time.Minute)})
+	info.ChannelSetting.Proxy = "https://proxy.example"
+	other := New(plugin)
+	other.Init(info)
+	require.NotNil(t, other.ValidateRequestAndSetAction(c, info))
+	info.ChannelSetting.Proxy = ""
+	info.ApiKey = strings.Replace(info.ApiKey, "a@example.com", "b@example.com", 1)
+	require.NotNil(t, other.ValidateRequestAndSetAction(c, info))
+	assert.Equal(t, 1, exchanges)
 }
 
 func TestTaskEstimateKeepsCredentialsAndBlocksDriverFetch(t *testing.T) {
@@ -210,6 +249,15 @@ export function buildContentRequest(ctx){return {url:ctx.baseUrl+"/content/"+ctx
 				assert.Equal(t, tc.wantAuthHeader, ctx["authHeader"], name)
 				assert.Equal(t, tc.wantAPIKey, ctx["apiKey"], name)
 				assert.Equal(t, tc.wantAuthHeader, ctx["auth"].(map[string]any)["authHeader"], name)
+			}
+
+			if tc.channelType == constant.ChannelTypeNewAPI {
+				quote := New(plugin)
+				quote.Init(info)
+				common.SetContextKey(c, constant.ContextKeyRequestEstimate, true)
+				c.Set("task_request", relaycommon.TaskSubmitReq{Prompt: "p"})
+				require.Nil(t, quote.ValidateRequestAndSetAction(c, info))
+				assert.Equal(t, tc.wantAuthHeader, quote.submitContext(c, info)["authHeader"])
 			}
 
 			content, err := adaptor.BuildContentRequest(t.Context(), task, "video", channel.TaskArtifactClientRequest{Method: http.MethodGet})

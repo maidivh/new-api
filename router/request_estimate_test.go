@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -15,6 +16,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -61,6 +64,119 @@ func newEstimateHarness(t *testing.T) *relayHarness {
 	})
 	common.QuotaPerUnit = 500000
 	return h
+}
+
+func TestRequestEstimateNativeJSON(t *testing.T) {
+	h := newEstimateHarness(t)
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"probe-model":0.02}`))
+	registry := jsplugin.NewRegistry()
+	jsplugin.DefaultRegistry, defaultPluginDispatcher.registry = registry, registry
+	engine := gin.New()
+	SetRelayRouter(engine)
+	engine.NoRoute(SetPluginRouter(engine))
+	const src = `
+export const meta = {apiVersion:1,key:"quote-json",name:"Test",version:"1.0.0",author:{name:"Test"},models:["probe-model"],fetchMode:"per_task",routes:[{path:"/json/jobs",method:"POST",type:"submit",decode:"job",render:"show"}]};
+export const native={job(ctx){if(!ctx.requestHeaders["Content-Length"]) throw Error("expected length");return {kind:"submit",model:"probe-model",requestBody:{items:ctx.body.value}};},show(){return {ok:true};}};
+export function buildSubmitRequest(ctx){return {method:"POST",url:ctx.baseUrl+"/submit",body:ctx.requestBody};}
+export function parseSubmitResponse(){return {taskId:"mock-job"};}
+export function buildQueryRequest(ctx){return {url:ctx.baseUrl+"/query"};}
+export function parseTaskResult(){return {status:"SUCCESS"};}`
+	_, err := registry.Register(src, jsplugin.Options{})
+	require.NoError(t, err)
+	ch := h.pluginChannel("quote-json", "secret")
+	ch.Models = "probe-model"
+	h.install(t, ch)
+	send := func(path, media string, data []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(data))
+		req.Header.Set("Content-Type", media)
+		req.Header.Set("Content-Length", strconv.Itoa(len(data)))
+		req.Header.Set("Authorization", "Bearer "+relayTestToken)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		return w
+	}
+	for _, tc := range []struct {
+		media, body string
+		encoded     bool
+	}{
+		{"application/vnd.vendor+json; charset=utf-8", `{"prompt":"kite"}`, true},
+		{"application/json", `[{"prompt":"kite"}]`, true},
+		{"application/json", `[{"prompt":"kite"}]`, false},
+	} {
+		t.Run(tc.media, func(t *testing.T) {
+			const path = "/json/jobs"
+			input := gin.H{"method": "POST", "path": path, "headers": http.Header{"Content-Type": {tc.media}}}
+			if tc.encoded {
+				input["body_base64"] = base64.StdEncoding.EncodeToString([]byte(tc.body))
+			} else {
+				input["body"] = common.RawMessage(tc.body)
+			}
+			data, err := common.Marshal(input)
+			require.NoError(t, err)
+			hits := len(h.upstream.captured())
+			before := estimateState(t)
+			q := send(requestEstimatePath, "application/json", data)
+			require.Equal(t, http.StatusOK, q.Code, q.Body.String())
+			assert.Equal(t, before, estimateState(t))
+			require.Len(t, h.upstream.captured(), hits)
+			assert.Contains(t, q.Body.String(), `"quota":10000`)
+			start, err := model.GetTokenById(h.tokenID)
+			require.NoError(t, err)
+			r := send(path, tc.media, []byte(tc.body))
+			h.waitIdle(t)
+			require.Equal(t, http.StatusOK, r.Code, r.Body.String())
+			end, err := model.GetTokenById(h.tokenID)
+			require.NoError(t, err)
+			assert.Equal(t, 10000, start.RemainQuota-end.RemainQuota)
+		})
+	}
+}
+
+func TestRequestEstimateEnvelopeLimits(t *testing.T) {
+	h := newEstimateHarness(t)
+	old := constant.MaxRequestBodyMB
+	constant.MaxRequestBodyMB = 1
+	t.Cleanup(func() { constant.MaxRequestBodyMB = old })
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"quote-image":0.02}`))
+	ch := h.newChannel(constant.ChannelTypeOpenAI, "secret")
+	ch.Models = "quote-image"
+	h.install(t, ch)
+	const limit = 1 << 20
+	var form bytes.Buffer
+	w := multipart.NewWriter(&form)
+	require.NoError(t, w.WriteField("model", "quote-image"))
+	require.NoError(t, w.WriteField("prompt", "edit"))
+	file, err := w.CreateFormFile("image", "test.png")
+	require.NoError(t, err)
+	_, err = file.Write(bytes.Repeat([]byte("b"), 850<<10))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	// Pad the multipart epilogue up to the normal upload limit.
+	form.Write(bytes.Repeat([]byte(" "), limit-form.Len()))
+	const path = "/v1/images/edits"
+	before := estimateState(t)
+	for _, size := range []int{limit, limit + 1, 2 * limit} {
+		body := form.Bytes()
+		if size > len(body) {
+			body = append(body, bytes.Repeat([]byte(" "), size-len(body))...)
+		}
+		data, err := common.Marshal(gin.H{"method": "POST", "path": path, "headers": http.Header{"Content-Type": {w.FormDataContentType()}}, "body_base64": base64.StdEncoding.EncodeToString(body)})
+		require.NoError(t, err)
+		require.Greater(t, len(data), limit)
+		quoted := h.post(t, requestEstimatePath, string(data))
+		if size == limit {
+			assert.Equal(t, http.StatusOK, quoted.status, quoted.body)
+		} else {
+			assert.Equal(t, http.StatusRequestEntityTooLarge, quoted.status, quoted.body)
+		}
+	}
+	const target = "/v1/images/generations"
+	oversized := `{"model":"quote-image","prompt":"` + strings.Repeat("a", limit) + `"}`
+	assert.Equal(t, http.StatusRequestEntityTooLarge, h.post(t, requestEstimatePath, `{"method":"POST","path":"`+target+`","body":`+oversized+`}`).status)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, h.post(t, target, oversized).status)
+	assert.Empty(t, h.upstream.captured())
+	assert.Equal(t, before, estimateState(t))
 }
 
 func TestRequestEstimate(t *testing.T) {
@@ -122,9 +238,17 @@ func TestRequestEstimate(t *testing.T) {
 	assert.Equal(t, 400, quote(target, `{"model":"quote-image","prompt":"kite","n":129}`).Code)
 	assert.Equal(t, 422, quote("/v1/chat/completions", image).Code)
 	assert.Equal(t, 422, quote("/v1/requests/estimate", image).Code)
+	assert.Equal(t, 422, quote("/v1/requests/estimate/", image).Code)
 	assert.Equal(t, 400, quote("https://example.invalid/v1/videos", image).Code)
 	assert.Equal(t, 400, quote("/v1/../api/users", image).Code)
 	assert.Equal(t, 400, send(relayTestToken, gin.H{"method": "POST", "path": target, "body": common.RawMessage(image), "headers": http.Header{"X-Rate": {"a"}, "x-rate": {"b"}}}).Code)
+	for _, headers := range []http.Header{
+		{"Content-Length": {"123"}, "content-length": {}},
+		{"Content-Length": {"42", "43"}},
+		{"X-Rate": {}, "x-rate": {}},
+	} {
+		assert.Equal(t, 400, send(relayTestToken, gin.H{"method": "POST", "path": target, "body": common.RawMessage(image), "headers": headers}).Code)
+	}
 	assert.Equal(t, 400, send(relayTestToken, gin.H{"method": "POST", "path": target, "body": gin.H{}, "body_base64": "e30="}).Code)
 	assert.Equal(t, before, estimateState(t))
 	cached, err := model.CacheGetChannel(channel.Id)
@@ -226,6 +350,21 @@ func TestRequestEstimate(t *testing.T) {
 			assert.Equal(t, before, estimateState(t))
 		})
 	}
+	t.Run("image protocol header override", func(t *testing.T) {
+		ch := h.pluginChannel("alibaba", "channel-secret")
+		ch.Models = "wan2.7-image"
+		ch.ParamOverride = common.GetPointer(`{"operations":[{"mode":"set","path":"parameters.n","value":3,"conditions":[{"path":"request_headers.user-agent","mode":"full","value":"quote-client"}]}]}`)
+		h.install(t, ch)
+		const body = `{"model":"wan2.7-image","prompt":"kite","n":1,"parameters":{"n":1}}`
+		before := estimateState(t)
+		missing := quote(target, body)
+		assert.Equal(t, http.StatusUnprocessableEntity, missing.Code, missing.Body.String())
+		assert.NotContains(t, missing.Body.String(), `"quota"`)
+		explicit := send(relayTestToken, gin.H{"method": "POST", "path": target, "body": common.RawMessage(body), "headers": http.Header{"User-Agent": {"quote-client"}}})
+		require.Equal(t, http.StatusOK, explicit.Code, explicit.Body.String())
+		assert.Contains(t, explicit.Body.String(), `"quota":2250`)
+		assert.Equal(t, before, estimateState(t))
+	})
 	t.Run("partially decoded binding does not survive a second read", func(t *testing.T) {
 		ch := h.pluginChannel("alibaba", "channel-secret")
 		ch.Models = "happywan"
@@ -258,7 +397,7 @@ func TestRequestEstimatePrechargeParity(t *testing.T) {
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{}`}))
 	const target = "/v1/images/generations"
 	const body = `{"model":"quote-image","n":1,"prompt":"kite"}`
-	const envelope = `{"method":"POST","path":"/v1/images/generations","headers":{"Content-Length":["999"]},"body":` + body + `}`
+	const envelope = `{"method":"POST","path":"/v1/images/generations","headers":{"Content-Length":["999"],"X-Client-Trace":["trace-1"]},"body":` + body + `}`
 	var remaining atomic.Int64
 	h.upstream.respond = func(w http.ResponseWriter, _ int, req capturedRequest) {
 		token, err := model.GetTokenById(h.tokenID)
@@ -327,6 +466,102 @@ func TestRequestEstimatePrechargeParity(t *testing.T) {
 			"billing_setting.billing_expr": string(exprs),
 		}))
 	}
+	t.Run("channel overrides cannot infer headers", func(t *testing.T) {
+		defer h.install(t, ch)
+		setPrice(t, `tier("price",fixed(0.02)) * image_count`)
+		const implicit = `{"method":"POST","path":"/v1/images/generations","body":` + body + `}`
+		for _, tc := range []struct{ key, value string }{
+			{"authorization", "Bearer "},
+			{"user-agent", "Go-http"},
+			{"accept-encoding", "gzip"},
+			{"content-length", strconv.Itoa(len(body))},
+		} {
+			t.Run(tc.key, func(t *testing.T) {
+				channel := h.newChannel(constant.ChannelTypeOpenAI, "override")
+				channel.Models = ch.Models
+				channel.ParamOverride = common.GetPointer(`{"operations":[{"mode":"set","path":"n","value":3,"conditions":[{"path":"request_headers.` + tc.key + `","mode":"contains","value":"` + tc.value + `"}]}]}`)
+				h.install(t, channel)
+				before, hits := estimateState(t), len(h.upstream.captured())
+				q := h.post(t, requestEstimatePath, implicit)
+				assert.Equal(t, http.StatusUnprocessableEntity, q.status, q.body)
+				assert.NotContains(t, q.body, `"quota"`)
+				assert.Equal(t, before, estimateState(t))
+				require.Len(t, h.upstream.captured(), hits)
+				if tc.key == "content-length" {
+					// A declared fixed length is reconstructed, including for channel conditions.
+					check(t, 30000, 30000)
+					return
+				}
+				live := h.post(t, target, body)
+				require.Equal(t, http.StatusOK, live.status, live.body)
+				assert.Equal(t, 30000, live.quota)
+			})
+		}
+		for _, tc := range []struct {
+			name, ops string
+			status    int
+		}{
+			{"pipe", `{"mode":"set","path":"n","value":3,"conditions":[{"path":"request_headers|authorization","mode":"prefix","value":"Bearer"}]}`, 422},
+			{"wildcard", `{"mode":"set","path":"n","value":3,"conditions":[{"path":"request_*.authorization","mode":"prefix","value":"Bearer"}]}`, 422},
+			{"copy from client", `{"mode":"copy_header","from":"User-Agent","to":"X-Source"},{"mode":"set","path":"n","value":3,"conditions":[{"path":"header_override.x-source","mode":"prefix","value":"Go-http"}]}`, 422},
+			{"unmatched operation", `{"mode":"pass_headers","value":["User-Agent"],"conditions":[{"path":"model","mode":"full","value":"other-model"}]}`, 200},
+			{"copy from channel", `{"mode":"set_header","path":"User-Agent","value":"fixed"},{"mode":"copy_header","from":"User-Agent","to":"X-Source"}`, 200},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				channel := h.newChannel(constant.ChannelTypeOpenAI, "override")
+				channel.Models = ch.Models
+				channel.ParamOverride = common.GetPointer(`{"operations":[` + tc.ops + `]}`)
+				h.install(t, channel)
+				if tc.status == 200 {
+					check(t, 10000, 10000)
+					return
+				}
+				q := h.post(t, requestEstimatePath, implicit)
+				assert.Equal(t, tc.status, q.status, q.body)
+				assert.NotContains(t, q.body, `"quota"`)
+			})
+		}
+		channel := h.newChannel(constant.ChannelTypeOpenAI, "override")
+		channel.Models = ch.Models
+		channel.ParamOverride = common.GetPointer(`{"operations":[{"mode":"set","path":"n","value":3,"conditions":[{"path":"request_headers.content-type","mode":"full","value":"application/json"}]}]}`)
+		h.install(t, channel)
+		check(t, 30000, 30000)
+		channel.ParamOverride = common.GetPointer(`{"operations":[{"mode":"set","path":"n","value":3,"conditions":[{"path":"request_headers.x-client-trace","mode":"full","value":"trace-1"}]}]}`)
+		h.install(t, channel)
+		check(t, 30000, 30000)
+		// The first evaluation short-circuits. Only the final quantity needs the header.
+		setPrice(t, `tier("price",fixed(0.02)) * image_count * (image_count > 1 && header("authorization") != "" ? 2 : 1)`)
+		q := h.post(t, requestEstimatePath, envelope)
+		assert.Equal(t, http.StatusUnprocessableEntity, q.status, q.body)
+		assert.NotContains(t, q.body, `"quota"`)
+	})
+	t.Run("unavailable billing headers", func(t *testing.T) {
+		before := estimateState(t)
+		hits := len(h.upstream.captured())
+		for _, tc := range []struct {
+			name, condition string
+			headers         http.Header
+		}{
+			{"credential", `header(" AUTHORIZATION ") != ""`, http.Header{"Authorization": {"Bearer ignored"}}},
+			{"proxy", `header("x-forwarded-for") != ""`, nil},
+			{"implicit length", `header("content-length") != ""`, nil},
+			{"gzip", `header("content-length") != ""`, http.Header{"Content-Encoding": {"gzip"}, "Content-Length": {"47"}}},
+			{"chunked", `header("content-length") != ""`, http.Header{"Transfer-Encoding": {"chunked"}, "Content-Length": {"47"}}},
+			{"implicit agent", `header("user-agent") != ""`, nil},
+			{"implicit encoding", `header("accept-encoding") != ""`, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setPrice(t, `tier("price",fixed(0.02)) * image_count * (`+tc.condition+` ? 3 : 1)`)
+				data, err := common.Marshal(gin.H{"method": "POST", "path": target, "headers": tc.headers, "body_base64": base64.StdEncoding.EncodeToString([]byte(body))})
+				require.NoError(t, err)
+				resp := h.post(t, requestEstimatePath, string(data))
+				assert.Equal(t, http.StatusUnprocessableEntity, resp.status, resp.body)
+				assert.NotContains(t, resp.body, `"quota"`)
+			})
+		}
+		assert.Equal(t, before, estimateState(t))
+		assert.Len(t, h.upstream.captured(), hits)
+	})
 	t.Run("content length reflects target bytes", func(t *testing.T) {
 		setPrice(t, `tier("image", fixed(0.02)) * image_count * (header("content-length") == "`+strconv.Itoa(len(body))+`" ? 3 : 1)`)
 		check(t, 30000, 30000)
@@ -380,4 +615,99 @@ func TestRequestEstimatePrechargeParity(t *testing.T) {
 		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":0}`))
 		check(t, 0, 0)
 	})
+}
+
+// The video endpoint can select once with the client's model spelling and
+// again with the plugin's canonical model. Both reads must see the same
+// binding changes as a real submission without mutating the shared cache.
+func TestRequestEstimateStrictAffinity(t *testing.T) {
+	h := newEstimateHarness(t)
+	usable, auto := setting.UserUsableGroups2JSONString(), setting.AutoGroups2JsonString()
+	t.Cleanup(func() {
+		assert.NoError(t, setting.UpdateUserUsableGroupsByJSONString(usable))
+		assert.NoError(t, setting.UpdateAutoGroupsByJsonString(auto))
+	})
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","auto":"Auto"}`))
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["default","vip"]`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1.5,"vip":0.5}`))
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", h.tokenID).Update("group", "auto").Error)
+	registry := jsplugin.NewRegistry()
+	jsplugin.DefaultRegistry, defaultPluginDispatcher.registry = registry, registry
+	src, err := plugins.Source("alibaba")
+	require.NoError(t, err)
+	_, err = registry.RegisterFactory(src, jsplugin.Options{Key: "alibaba"})
+	require.NoError(t, err)
+	exprs, err := common.Marshal(map[string]string{
+		billing_setting.PluginBillingExprKey("alibaba", "happywan"): `tier("base", u("seconds") * 0.001)`,
+	})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{billing_setting.PluginBillingExprOption: string(exprs)}))
+	base := h.pluginChannel("alibaba", "base")
+	base.Models = "happywan"
+	h.install(t, base)
+	vip := h.pluginChannel("alibaba", "vip")
+	vip.Group, vip.Models = "vip", base.Models
+	require.NoError(t, vip.Insert())
+	model.InitChannelCache()
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"output":{"task_id":"job-` + strconv.Itoa(attempt) + `","task_status":"PENDING"}}`))
+	}
+
+	affinity := operation_setting.GetChannelAffinitySetting()
+	affinity.Enabled = true
+	missing := vip.Id + 1
+	for _, tc := range []struct {
+		name, model string
+		binding     int
+		keep        bool
+		group       string
+		quota       int
+	}{
+		{"canonical model clears stale match", "HappyWan", vip.Id, false, "default", 3750},
+		{"removed channel", "happywan", missing, false, "default", 3750},
+		{"keep unavailable binding", "happywan", missing, true, "", 0},
+		{"active binding", "happywan", vip.Id, false, "vip", 1250},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			affinity.KeepOnChannelDisabled = tc.keep
+			affinity.Rules = []operation_setting.ChannelAffinityRule{{
+				Name: t.Name(), ModelRegex: []string{"(?i)^happywan$"}, SessionMode: "strict", IncludeRuleName: true,
+				KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "context_int", Key: "id"}},
+			}}
+			seed, _ := gin.CreateTestContext(httptest.NewRecorder())
+			seed.Set("id", h.userID)
+			_, found := service.GetPreferredChannelByAffinity(seed, "happywan", "auto")
+			require.False(t, found)
+			service.RecordChannelAffinity(seed, tc.binding)
+			t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(seed) })
+
+			body := `{"model":"` + tc.model + `","prompt":"kite","seconds":5}`
+			before, hits := estimateState(t), len(h.upstream.captured())
+			q := h.post(t, "/v1/requests/estimate", `{"method":"POST","path":"/v1/videos","body":`+body+`}`)
+			require.Equal(t, before, estimateState(t))
+			require.Len(t, h.upstream.captured(), hits)
+			id, found := service.GetPreferredChannelByAffinity(seed, "happywan", "auto")
+			require.True(t, found)
+			require.Equal(t, tc.binding, id)
+
+			real := h.post(t, "/v1/videos", body)
+			require.Equal(t, tc.quota, real.quota)
+			require.Equal(t, real.status, q.status, q.body)
+			if tc.keep {
+				require.Equal(t, http.StatusServiceUnavailable, real.status)
+				require.Len(t, h.upstream.captured(), hits)
+				return
+			}
+			require.Equal(t, http.StatusOK, real.status, real.body)
+			require.Len(t, h.upstream.captured(), hits+1)
+			var quote struct {
+				Group string `json:"group"`
+				Quota int    `json:"quota"`
+			}
+			require.NoError(t, common.Unmarshal([]byte(q.body), &quote))
+			assert.Equal(t, tc.group, quote.Group)
+			assert.Equal(t, real.quota, quote.Quota)
+		})
+	}
 }

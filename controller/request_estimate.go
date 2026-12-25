@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"math"
 	"net/http"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -29,7 +31,7 @@ type RequestEstimate struct {
 	Group    string `json:"group"`
 }
 
-func EstimateRequest(c *gin.Context) (*RequestEstimate, int) {
+func EstimateRequest(c *gin.Context, headerAvailable func(string) bool) (*RequestEstimate, int) {
 	if !common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) || c.GetInt("channel_id") == 0 {
 		return nil, http.StatusBadRequest
 	}
@@ -48,8 +50,12 @@ func EstimateRequest(c *gin.Context) (*RequestEstimate, int) {
 			return nil, http.StatusBadRequest
 		}
 		info.SetRequestPluginIngress(steps, record)
+		info.BillingRequestInput = &billingexpr.RequestInput{HeaderAvailable: headerAvailable}
 		quota, apiErr := relay.EstimateImageQuota(c, info)
 		if apiErr != nil {
+			if errors.Is(apiErr, billingexpr.ErrHeaderUnavailable) {
+				return nil, http.StatusUnprocessableEntity
+			}
 			return nil, apiErr.StatusCode
 		}
 		return nominalEstimate(info, quota)
@@ -60,6 +66,7 @@ func EstimateRequest(c *gin.Context) (*RequestEstimate, int) {
 	}
 	if endpoint {
 		info.OriginModelName = c.GetString("resolved_task_model")
+		info.BillingRequestInput = &billingexpr.RequestInput{HeaderAvailable: headerAvailable}
 	}
 	info.Action = c.GetString("task_action")
 	// The legacy remix handler can switch credentials outside the distributor.

@@ -28,11 +28,23 @@ import (
 // The envelope follows Yasin-cxh's proposal in #8209. Only the outer
 // request authenticates. The inner request never enters the relay router.
 type estimateEnvelope struct {
-	Method     string            `json:"method"`
-	Path       string            `json:"path"`
-	Headers    http.Header       `json:"headers"`
-	Body       common.RawMessage `json:"body"`
-	BodyBase64 *string           `json:"body_base64"`
+	Method      string            `json:"method"`
+	Path        string            `json:"path"`
+	Headers     http.Header       `json:"headers"`
+	Body        common.RawMessage `json:"body"`
+	BodyBase64  *string           `json:"body_base64"`
+	fixedLength bool
+}
+
+// excludedEstimateHeader receives a lowercase name. The same list guards
+// both the inner request and expressions reading its headers at runtime.
+func excludedEstimateHeader(key string) bool {
+	switch key {
+	case "authorization", "proxy-authorization", "api-key", "x-api-key", "x-goog-api-key", "mj-api-secret", "cookie", "host",
+		"connection", "upgrade", "content-encoding", "transfer-encoding", "forwarded", "x-real-ip", "x-client-ip", "cf-connecting-ip", "true-client-ip":
+		return true
+	}
+	return strings.HasPrefix(key, "x-forwarded-") || strings.HasPrefix(key, "sec-websocket-")
 }
 
 func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
@@ -43,7 +55,7 @@ func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 		return nil, http.StatusBadRequest
 	}
 	if (e.Method != http.MethodPost && e.Method != http.MethodPut && e.Method != http.MethodPatch) ||
-		target.Path == "/v1/requests/estimate" ||
+		(e.Method == http.MethodPost && strings.TrimSuffix(target.Path, "/") == requestEstimatePath) ||
 		(strings.HasPrefix(target.Path, "/v1beta/models/") && !strings.HasSuffix(target.Path, ":predictLongRunning")) {
 		return nil, http.StatusUnprocessableEntity
 	}
@@ -61,18 +73,32 @@ func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 			return nil, http.StatusBadRequest
 		}
 	}
+	if int64(len(body)) > middleware.RequestBodyLimitBytes() {
+		return nil, http.StatusRequestEntityTooLarge
+	}
 	header := make(http.Header)
+	seen := make(map[string]bool, len(e.Headers))
+	var explicitLength, encoded bool
 	for name, values := range e.Headers {
-		if !httpguts.ValidHeaderFieldName(name) || len(header.Values(name)) != 0 {
+		key := strings.ToLower(name)
+		if !httpguts.ValidHeaderFieldName(name) || seen[key] {
 			return nil, http.StatusBadRequest
 		}
-		key := strings.ToLower(name)
+		seen[key] = true
 		switch key {
-		case "authorization", "proxy-authorization", "api-key", "x-api-key", "x-goog-api-key", "mj-api-secret", "cookie", "host",
-			"connection", "upgrade", "content-length", "content-encoding", "transfer-encoding", "forwarded", "x-real-ip", "x-client-ip", "cf-connecting-ip", "true-client-ip":
+		case "content-length":
+			if len(values) != 1 {
+				return nil, http.StatusBadRequest
+			}
+			if _, err := strconv.ParseUint(values[0], 10, 63); err != nil {
+				return nil, http.StatusBadRequest
+			}
+			explicitLength = true
 			continue
+		case "content-encoding", "transfer-encoding":
+			encoded = true
 		}
-		if strings.HasPrefix(key, "x-forwarded-") || strings.HasPrefix(key, "sec-websocket-") {
+		if excludedEstimateHeader(key) {
 			continue
 		}
 		for _, value := range values {
@@ -92,21 +118,23 @@ func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 	if err != nil {
 		return nil, http.StatusBadRequest
 	}
-	switch mediaType {
-	case "application/json":
-		if !bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
-			return nil, http.StatusBadRequest
-		}
-	case "multipart/form-data", "application/x-www-form-urlencoded":
+	switch {
+	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
+		// Native routes accept JSON values such as batches. The target
+		// decoder enforces its own schema, just as it does on submission.
+	case mediaType == "multipart/form-data" || mediaType == "application/x-www-form-urlencoded":
 		if e.BodyBase64 == nil || (mediaType == "multipart/form-data" && params["boundary"] == "") {
 			return nil, http.StatusBadRequest
 		}
 	default:
 		return nil, http.StatusUnsupportedMediaType
 	}
-	// The billing expression reads Header, while the decoders use ContentLength.
-	// Reconstruct both from the target bytes, never from a client-supplied length.
-	header.Set("Content-Length", strconv.Itoa(len(body)))
+	// Model normal HTTP delivery for native decoders. Pricing rules need
+	// explicit confirmation of fixed-length transport. Never trust the supplied count.
+	e.fixedLength = explicitLength && !encoded
+	if !encoded {
+		header.Set("Content-Length", strconv.Itoa(len(body)))
+	}
 	req := &http.Request{
 		Method: e.Method, URL: target, RequestURI: target.RequestURI(), Header: header, Body: io.NopCloser(bytes.NewReader(body)),
 		ContentLength: int64(len(body)), RemoteAddr: outer.RemoteAddr, Host: outer.Host, TLS: outer.TLS,
@@ -117,9 +145,10 @@ func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 type estimateContextKey struct{}
 
 type estimateContext struct {
-	outer   *gin.Context
-	quote   *controller.RequestEstimate
-	pricing bool
+	outer       *gin.Context
+	quote       *controller.RequestEstimate
+	pricing     bool
+	fixedLength bool
 }
 
 // Only the typed quote leaves the private router. Validation, plugin and
@@ -132,7 +161,10 @@ func requestEstimateHandler() gin.HandlerFunc {
 			estimateError(c, http.StatusUnsupportedMediaType, false)
 			return
 		}
-		if err := common.UnmarshalBodyReusable(c, &envelope); err != nil {
+		// Only the decoded target needs reusable storage. Read the wrapper
+		// once through the estimate route's post-decompression limit.
+		defer c.Request.Body.Close()
+		if err := common.DecodeJsonBody(c.Request.Body, &envelope); err != nil {
 			status := http.StatusBadRequest
 			if common.IsRequestBodyTooLargeError(err) {
 				status = http.StatusRequestEntityTooLarge
@@ -140,13 +172,12 @@ func requestEstimateHandler() gin.HandlerFunc {
 			estimateError(c, status, false)
 			return
 		}
-		common.CleanupBodyStorage(c)
 		req, status := envelope.request(c.Request)
 		if status != 0 {
 			estimateError(c, status, false)
 			return
 		}
-		state := &estimateContext{outer: c}
+		state := &estimateContext{outer: c, fixedLength: envelope.fixedLength}
 		req = req.WithContext(context.WithValue(req.Context(), estimateContextKey{}, state))
 		writer := newGatedResponseWriter(c.Writer)
 		routes.ServeHTTP(writer, req)
@@ -193,7 +224,16 @@ func estimateRouter() *gin.Engine {
 	quote := func(c *gin.Context) {
 		state := c.Request.Context().Value(estimateContextKey{}).(*estimateContext)
 		state.pricing = true
-		result, status := controller.EstimateRequest(c)
+		result, status := controller.EstimateRequest(c, func(key string) bool {
+			switch key {
+			case "content-length":
+				return state.fixedLength
+			case "user-agent", "accept-encoding":
+				// The HTTP client may add these without the caller's knowledge.
+				return c.GetHeader(key) != ""
+			}
+			return !excludedEstimateHeader(key)
+		})
 		state.quote = result
 		c.Status(status)
 	}

@@ -53,7 +53,11 @@ func (a *TaskAdaptor) useFreshSubmitCredential(c *gin.Context, info *relaycommon
 	}
 	if credential == nil {
 		if a.estimating && info.ChannelType != constant.ChannelTypeNewAPI && !staticTaskAuth(a.plugin.Meta.Auth) {
-			return errors.New("task pricing requires an upstream credential exchange")
+			entry, ok := lookupAuth(info.ApiKey, info.ChannelSetting.Proxy)
+			if !ok {
+				return errors.New("task pricing requires an upstream credential exchange")
+			}
+			a.estimateAuth = &estimateAuth{key: info.ApiKey, proxy: info.ChannelSetting.Proxy, entry: entry}
 		}
 		return nil
 	}

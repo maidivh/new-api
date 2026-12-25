@@ -418,6 +418,47 @@ func TestPluginStaticRouteConflictsAreExcluded(t *testing.T) {
 	}
 }
 
+func TestRequestEstimatePreservesPluginRoutes(t *testing.T) {
+	outer := newOuterPluginTestEngine()
+	SetRelayRouter(outer)
+	registry := jsplugin.NewRegistry()
+	builder := newPluginGenerationBuilder(outer.Routes(), nil, testPluginRouteHandlers(
+		func(c *gin.Context, _ *jsplugin.RoutingGeneration, binding jsplugin.RouteBinding) {
+			c.String(http.StatusOK, binding.Plugin.Meta.Key)
+		},
+	))
+	require.NoError(t, registry.SetGenerationPreparer(builder.prepare))
+	outer.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch)
+
+	const estimate = "/v1/requests/estimate"
+	for _, tc := range []struct {
+		pattern, path string
+		skipped       bool
+	}{
+		{"/v1/requests/:operation", "/v1/requests/translate", false},
+		{"/v1/requests/:operation/", "/v1/requests/translate/", false},
+		{"/v1/requests/*rest", "/v1/requests/translate/job", false},
+		{estimate, estimate, true},
+		{estimate + "/", estimate + "/", true},
+		{"/v1/chat/:operation", "/v1/chat/translate", true},
+	} {
+		t.Run(strings.TrimPrefix(tc.pattern, "/"), func(t *testing.T) {
+			plugin := compileRouterPlugin(t, "jobs", "1.0.0", fmt.Sprintf(`[{method:"POST", path:%q, type:"submit"}]`, tc.pattern))
+			require.NoError(t, registry.ReplaceOverrides([]*jsplugin.LoadedPlugin{plugin}))
+			require.Empty(t, registry.RoutingErrors())
+			assert.Equal(t, http.StatusUnauthorized, performPluginRequest(outer, http.MethodPost, estimate).Code)
+			assert.Equal(t, http.StatusTemporaryRedirect, performPluginRequest(outer, http.MethodPost, estimate+"/").Code)
+			assert.Equal(t, "jobs", performPluginRequest(outer, http.MethodPost, "/jobs"+tc.path).Body.String())
+			if tc.skipped {
+				assert.Equal(t, []jsplugin.SkippedRoute{{PluginKey: "jobs", Route: plugin.Meta.Routes[0], Reason: "host_route"}}, registry.Generation().SkippedRoutes())
+				return
+			}
+			assert.Empty(t, registry.Generation().SkippedRoutes())
+			assert.Equal(t, "jobs", performPluginRequest(outer, http.MethodPost, tc.path).Body.String())
+		})
+	}
+}
+
 // Built-in and uploaded plugins alike serve their top-level paths, /v1 ones
 // included, unless a host route answers first or the first segment is another
 // plugin's key. Every plugin keeps its /{key} address, so a key may not name a
