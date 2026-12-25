@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel"
 	vertexcore "github.com/QuantumNous/new-api/relay/channel/vertex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -91,7 +92,10 @@ func TestTaskEstimateKeepsCredentialsAndBlocksDriverFetch(t *testing.T) {
 	upstream := newTaskUpstream(t)
 	const key = "estimate-credential"
 	source := strings.ReplaceAll(credentialTaskPlugin, "%KEY%", key)
+	source = strings.Replace(source, "export const meta = {", `export const meta = {
+  channelConfig: {type:"object",properties:{project:{type:"string",title:"Project"}}},`, 1)
 	source = strings.Replace(source, "export function buildSubmitRequest(ctx) {", `export function buildSubmitRequest(ctx) {
+  if (ctx.requestBody.requiresProject && ctx.config.project !== "test") throw new Error("missing project");
   if (ctx.requestBody.lookup) {
     try { utils.fetch({url:ctx.baseUrl + "/lookup"}); } catch (e) {}
   }`, 1)
@@ -103,13 +107,15 @@ func TestTaskEstimateKeepsCredentialsAndBlocksDriverFetch(t *testing.T) {
 	fresh := taskCredentialLine(t, key, "access", "account", 0)
 	expiring := taskCredentialLine(t, key, "access", "account", time.Now().Add(time.Second).Unix())
 	for _, tc := range []struct {
-		name, line string
-		lookup, ok bool
+		name, line, settings string
+		lookup, ok           bool
 	}{
-		{"usable", fresh, false, true},
-		{"refresh required", expiring, false, false},
-		{"login required", login, false, false},
-		{"caught fetch error", fresh, true, false},
+		{"usable", fresh, "", false, true},
+		{"refresh required", expiring, "", false, false},
+		{"login required", login, "", false, false},
+		{"caught fetch error", fresh, "", true, false},
+		{"valid project", fresh, `{"plugin_config":{"project":"test"}}`, false, true},
+		{"cleared partial project", fresh, `{"plugin_config":{"project":"test"},"allow_speed":2}`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stored := insertCredentialChannel(t, key, upstream.URL, tc.line, false)
@@ -119,8 +125,13 @@ func TestTaskEstimateKeepsCredentialsAndBlocksDriverFetch(t *testing.T) {
 			adaptor.Init(info)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
-			c.Set("task_request", map[string]any{"prompt": "test", "lookup": tc.lookup})
+			c.Set("task_request", map[string]any{"prompt": "test", "lookup": tc.lookup, "requiresProject": tc.settings != ""})
 			common.SetContextKey(c, constant.ContextKeyRequestEstimate, true)
+			if tc.settings != "" {
+				require.NoError(t, model.DB.Model(stored).Update("settings", tc.settings).Error)
+				stored.OtherSettings = tc.settings
+				info.ChannelOtherSettings = stored.RoutingOtherSettings(service.ChannelSettingsPreview(c))
+			}
 			taskErr := adaptor.ValidateRequestAndSetAction(c, info)
 			if tc.ok {
 				require.Nil(t, taskErr)
@@ -131,6 +142,7 @@ func TestTaskEstimateKeepsCredentialsAndBlocksDriverFetch(t *testing.T) {
 			got, err := model.GetChannelById(stored.Id, true)
 			require.NoError(t, err)
 			assert.Equal(t, tc.line, got.Key)
+			assert.Equal(t, stored.OtherSettings, got.OtherSettings)
 			assert.Equal(t, common.ChannelStatusEnabled, got.Status)
 		})
 	}

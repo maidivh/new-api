@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 )
@@ -89,6 +90,10 @@ func EstimateRequest(c *gin.Context) (*RequestEstimate, int) {
 func nominalEstimate(info *relaycommon.RelayInfo, quota int) (*RequestEstimate, int) {
 	if info.QuotaClamp != nil || quota < 0 || common.QuotaPerUnit <= 0 || math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) {
 		return nil, http.StatusBadRequest
+	}
+	quota, err := service.EstimatePreConsumeQuota(info, quota)
+	if err != nil {
+		return nil, http.StatusInternalServerError
 	}
 	return &RequestEstimate{
 		Quota: quota, Amount: decimal.NewFromInt(int64(quota)).Div(decimal.NewFromFloat(common.QuotaPerUnit)).String(),

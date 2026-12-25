@@ -48,13 +48,14 @@ func ClientRequestHeaders(header http.Header) map[string]string {
 const maxTaskPluginPersistedJSONBytes = 1 << 20
 
 type TaskAdaptor struct {
-	plugin         *pluginruntime.LoadedPlugin
-	info           *relaycommon.RelayInfo
-	estimating     bool
-	submit         *requestDescriptor
-	routeRequest   *pluginruntime.RouteRequestContext
-	requestHeaders map[string]string
-	files          []map[string]any
+	plugin          *pluginruntime.LoadedPlugin
+	info            *relaycommon.RelayInfo
+	estimating      bool
+	settingsPreview dto.ChannelSettingsPreview
+	submit          *requestDescriptor
+	routeRequest    *pluginruntime.RouteRequestContext
+	requestHeaders  map[string]string
+	files           []map[string]any
 	// hookRequestBody is hookRequestSource as hooks receive it.
 	hookRequestSource map[string]any
 	hookRequestBody   any
@@ -1431,18 +1432,12 @@ func (a *TaskAdaptor) applyChannelContext(ctx map[string]any, channelType int) {
 	if a.info == nil || !a.info.HasChannelMeta() || a.info.ChannelId == 0 || channelType == constant.ChannelTypeNewAPI {
 		return
 	}
-	if a.estimating && channelType == constant.ChannelTypeTaskPlugin {
-		// Use the selected settings. GetOtherSettings may repair malformed
-		// stored settings, which an estimate must never write.
-		ctx["config"] = pluginruntime.RawJSON(a.plugin.ChannelConfigFor(a.info.ChannelOtherSettings.PluginConfig))
-		return
-	}
 	channel, err := model.CacheGetChannel(a.info.ChannelId)
 	if err != nil {
 		return
 	}
 	if channelType == constant.ChannelTypeTaskPlugin {
-		ctx["config"] = pluginruntime.RawJSON(a.plugin.ChannelConfigFor(channel.GetOtherSettings().PluginConfig))
+		ctx["config"] = pluginruntime.RawJSON(a.plugin.ChannelConfigFor(channel.RoutingOtherSettings(a.settingsPreview).PluginConfig))
 		return
 	}
 	ctx["channelOther"] = channel.Other
@@ -1453,6 +1448,7 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 		return a.submit, nil
 	}
 	a.estimating = common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate)
+	a.settingsPreview = service.ChannelSettingsPreview(c)
 	if info.HasChannelMeta() {
 		if err := a.useFreshSubmitCredential(c, info); err != nil {
 			return nil, err

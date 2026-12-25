@@ -6,6 +6,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -15,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -28,7 +31,11 @@ func estimateState(t *testing.T) map[string]string {
 	state := map[string]string{}
 	for _, table := range []string{"users", "tokens", "channels", "abilities", "logs", "tasks", "user_subscriptions", "subscription_pre_consume_records"} {
 		var rows []map[string]any
-		require.NoError(t, model.DB.Table(table).Find(&rows).Error)
+		order := "id"
+		if table == "abilities" {
+			order = "channel_id, model"
+		}
+		require.NoError(t, model.DB.Table(table).Order(order).Find(&rows).Error)
 		data, err := common.Marshal(rows)
 		require.NoError(t, err)
 		state[table] = string(data)
@@ -36,7 +43,8 @@ func estimateState(t *testing.T) map[string]string {
 	return state
 }
 
-func TestRequestEstimate(t *testing.T) {
+func newEstimateHarness(t *testing.T) *relayHarness {
+	t.Helper()
 	t.Setenv("REQUEST_ESTIMATE_RATE_LIMIT", "1000")
 	h := newRelayHarness(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}))
@@ -52,6 +60,11 @@ func TestRequestEstimate(t *testing.T) {
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
 	})
 	common.QuotaPerUnit = 500000
+	return h
+}
+
+func TestRequestEstimate(t *testing.T) {
+	h := newEstimateHarness(t)
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1.5}`))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"quote-image":0.02}`))
 	registry := jsplugin.NewRegistry()
@@ -213,8 +226,158 @@ func TestRequestEstimate(t *testing.T) {
 			assert.Equal(t, before, estimateState(t))
 		})
 	}
+	t.Run("partially decoded binding does not survive a second read", func(t *testing.T) {
+		ch := h.pluginChannel("alibaba", "channel-secret")
+		ch.Models = "happywan"
+		h.install(t, ch)
+		require.NoError(t, model.DB.Model(ch).Update("setting", `{"task_plugin_key":"alibaba","proxy":2}`).Error)
+		model.InitChannelCache()
+		const body = `{"model":"happywan","prompt":"kite","seconds":5}`
+		before := estimateState(t)
+		q := quote("/v1/videos", body)
+		require.Equal(t, before, estimateState(t))
+		real := h.post(t, "/v1/videos", body)
+		require.Equal(t, http.StatusServiceUnavailable, real.status)
+		assert.Equal(t, real.status, q.Code)
+		assert.NotContains(t, q.Body.String(), `"quota"`)
+	})
 	registry.SetDisabledFactoryKeys([]string{"doubao"})
 	require.NoError(t, registry.ReplaceOverrides(nil))
 	assert.Equal(t, 422, quote("/api/v3/contents/generations/tasks", image).Code)
 	assert.Empty(t, h.upstream.captured())
+}
+
+// Observe the token while the upstream is handling the first request. Final
+// settlement alone cannot tell whether a temporary reservation was correct.
+func TestRequestEstimatePrechargeParity(t *testing.T) {
+	h := newEstimateHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}))
+	operation_setting.GetQuotaSetting().TrustQuotaUSD = 0
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"quote-image":0.02}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{}`}))
+	const target = "/v1/images/generations"
+	const body = `{"model":"quote-image","n":1,"prompt":"kite"}`
+	const envelope = `{"method":"POST","path":"/v1/images/generations","headers":{"Content-Length":["999"]},"body":` + body + `}`
+	var remaining atomic.Int64
+	h.upstream.respond = func(w http.ResponseWriter, _ int, req capturedRequest) {
+		token, err := model.GetTokenById(h.tokenID)
+		if assert.NoError(t, err) {
+			remaining.Store(int64(token.RemainQuota))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var input struct {
+			N int `json:"n"`
+		}
+		if !assert.NoError(t, common.Unmarshal([]byte(req.Body), &input)) {
+			return
+		}
+		data := make([]gin.H, input.N)
+		for i := range data {
+			data[i] = gin.H{"url": "https://example.invalid/image"}
+		}
+		response, err := common.Marshal(gin.H{"data": data})
+		if assert.NoError(t, err) {
+			_, _ = w.Write(response)
+		}
+	}
+	check := func(t *testing.T, wantHold, wantFinal int) {
+		t.Helper()
+		token, err := model.GetTokenById(h.tokenID)
+		require.NoError(t, err)
+		hits := len(h.upstream.captured())
+		before := estimateState(t)
+		q := h.post(t, "/v1/requests/estimate", envelope)
+		require.Equal(t, http.StatusOK, q.status, q.body)
+		require.Equal(t, before, estimateState(t))
+		require.Len(t, h.upstream.captured(), hits)
+		var quote struct {
+			Quota int `json:"quota"`
+		}
+		require.NoError(t, common.Unmarshal([]byte(q.body), &quote))
+		real := h.post(t, target, body)
+		require.Equal(t, http.StatusOK, real.status, real.body)
+		require.Len(t, h.upstream.captured(), hits+1)
+		held := token.RemainQuota - int(remaining.Load())
+		assert.Equal(t, wantHold, held)
+		assert.Equal(t, held, quote.Quota, "estimate versus actual reservation")
+		assert.Equal(t, wantFinal, real.quota)
+	}
+	ch := h.newChannel(constant.ChannelTypeOpenAI, "key")
+	ch.Models = "quote-image"
+	t.Run("damaged settings preserve priority and quantity", func(t *testing.T) {
+		h.install(t, ch)
+		hi := h.newChannel(constant.ChannelTypeOpenAI, "priority")
+		hi.Models = ch.Models
+		hi.Priority = common.GetPointer(int64(10))
+		hi.ParamOverride = common.GetPointer(`{"operations":[{"mode":"set","path":"n","value":3}]}`)
+		require.NoError(t, hi.Insert())
+		require.NoError(t, model.DB.Model(hi).Update("setting", `{"proxy":2}`).Error)
+		model.InitChannelCache()
+		check(t, 30000, 30000)
+	})
+
+	h.install(t, ch)
+	setPrice := func(t *testing.T, expr string) {
+		t.Helper()
+		exprs, err := common.Marshal(map[string]string{"quote-image": expr})
+		require.NoError(t, err)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			"billing_setting.billing_mode": `{"quote-image":"tiered_expr"}`,
+			"billing_setting.billing_expr": string(exprs),
+		}))
+	}
+	t.Run("content length reflects target bytes", func(t *testing.T) {
+		setPrice(t, `tier("image", fixed(0.02)) * image_count * (header("content-length") == "`+strconv.Itoa(len(body))+`" ? 3 : 1)`)
+		check(t, 30000, 30000)
+	})
+	setPrice(t, `tier("image", fixed(0)) * image_count`)
+	t.Run("zero price without a subscription", func(t *testing.T) { check(t, 0, 0) })
+	plan := &model.SubscriptionPlan{Title: "estimate", TotalAmount: 10000}
+	require.NoError(t, model.DB.Create(plan).Error)
+	model.InvalidateSubscriptionPlanCache(plan.Id)
+	t.Cleanup(func() { model.InvalidateSubscriptionPlanCache(plan.Id) })
+	now := common.GetTimestamp()
+	sub := &model.UserSubscription{
+		UserId: h.userID, PlanId: plan.Id, AmountTotal: plan.TotalAmount, Status: "active",
+		StartTime: now - 300, EndTime: now + 3600, AllowWalletOverflow: true,
+	}
+	require.NoError(t, model.DB.Create(sub).Error)
+	t.Run("subscription minimum refunded", func(t *testing.T) {
+		check(t, 1, 0)
+		var record model.SubscriptionPreConsumeRecord
+		require.NoError(t, model.DB.Where("user_id = ?", h.userID).First(&record).Error)
+		assert.Equal(t, int64(1), record.PreConsumed)
+	})
+	for _, tc := range []struct {
+		name, preference string
+		wallet, hold     int
+	}{
+		{"wallet only", "wallet_only", 100, 0},
+		{"subscription only", "subscription_only", 100, 1},
+		{"wallet first with balance", "wallet_first", 100, 0},
+		{"wallet first without balance", "wallet_first", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, err := common.Marshal(gin.H{"billing_preference": tc.preference})
+			require.NoError(t, err)
+			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", h.userID).Updates(map[string]any{"setting": string(settings), "quota": tc.wallet}).Error)
+			check(t, tc.hold, 0)
+		})
+	}
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", h.userID).Updates(map[string]any{"setting": "{}", "quota": 100}).Error)
+	require.NoError(t, model.DB.Model(sub).Update("amount_used", sub.AmountTotal).Error)
+	t.Run("exhausted subscription with wallet fallback", func(t *testing.T) { check(t, 0, 0) })
+	t.Run("due reset is projected without writing", func(t *testing.T) {
+		require.NoError(t, model.DB.Model(plan).Updates(map[string]any{
+			"quota_reset_period": model.SubscriptionResetCustom, "quota_reset_custom_seconds": 120,
+		}).Error)
+		model.InvalidateSubscriptionPlanCache(plan.Id)
+		check(t, 1, 0)
+	})
+	t.Run("free group skips the entire reservation", func(t *testing.T) {
+		operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = false
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":0}`))
+		check(t, 0, 0)
+	})
 }

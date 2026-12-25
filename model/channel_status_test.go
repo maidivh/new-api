@@ -137,22 +137,66 @@ func setupChannelStatusTest(t *testing.T) {
 	})
 }
 
-func TestEstimateRejectsUnreadableChannelSettingsWithoutRepair(t *testing.T) {
+func TestEstimateUsesChannelDefaultsWithoutRepair(t *testing.T) {
+	t.Cleanup(InitChannelCache)
 	setupChannelStatusTest(t)
 	invalid := "not JSON"
 	channel := Channel{
-		Type: constant.ChannelTypeTaskPlugin, Name: "estimate", Key: "a", Setting: &invalid,
+		Type: constant.ChannelTypeNewAPI, Name: "estimate", Key: "a", Models: "test-model",
+		Group: "default", Setting: &invalid, OtherSettings: invalid,
 	}
-	require.NoError(t, DB.Create(&channel).Error)
-	ok, _ := ChannelSatisfiesFilters(&channel, "test-model", []filterdto.ChannelFilter{
-		{Kind: filterdto.FilterTaskPluginIdentity, TaskPluginKey: "test"},
-		{Kind: filterdto.FilterReadableSettings},
-	})
-	assert.False(t, ok)
-	assert.Equal(t, &invalid, channel.Setting)
-	var stored Channel
-	require.NoError(t, DB.First(&stored, channel.Id).Error)
-	assert.Equal(t, &invalid, stored.Setting)
+	plugin := channel
+	plugin.Type, plugin.Name = constant.ChannelTypeTaskPlugin, "plugin"
+	require.NoError(t, channel.Insert())
+	require.NoError(t, plugin.Insert())
+	endpoint := filterdto.ChannelFilter{
+		Kind:           filterdto.FilterTaskPluginEndpoint,
+		TaskPluginKeys: []string{"test"}, RequestPath: "/v1/images/generations",
+	}
+	identity := filterdto.ChannelFilter{Kind: filterdto.FilterTaskPluginIdentity, TaskPluginKey: "test"}
+	for _, cached := range []bool{false, true} {
+		common.MemoryCacheEnabled = cached
+		InitChannelCache()
+		preview := make(filterdto.ChannelSettingsPreview)
+		endpoint.SettingsPreview, identity.SettingsPreview = preview, preview
+		selected, err := GetRandomSatisfiedChannel("default", "test-model", 0, []filterdto.ChannelFilter{endpoint})
+		require.NoError(t, err)
+		require.NotNil(t, selected, "the ordinary route remains eligible without a plugin binding")
+		assert.Equal(t, channel.Id, selected.Id)
+		allowed, _ := ChannelSatisfiesFilters(selected, "test-model", []filterdto.ChannelFilter{identity})
+		assert.False(t, allowed, "an invalid setting cannot establish a plugin binding")
+		assert.Empty(t, selected.RoutingOtherSettings(preview))
+		for _, id := range []int{channel.Id, plugin.Id} {
+			current, err := CacheGetChannel(id)
+			require.NoError(t, err)
+			assert.Equal(t, &invalid, current.Setting)
+			assert.Equal(t, invalid, current.OtherSettings)
+			var stored Channel
+			require.NoError(t, DB.First(&stored, id).Error)
+			assert.Equal(t, &invalid, stored.Setting)
+			assert.Equal(t, invalid, stored.OtherSettings)
+		}
+	}
+	// A type error still fills the plugin key on the first decode. A relay
+	// clears that column before checking the selected channel a second time.
+	partial := `{"task_plugin_key":"test","proxy":2}`
+	plugin.Setting = &partial
+	for range 2 {
+		identity.SettingsPreview = make(filterdto.ChannelSettingsPreview)
+		first, _ := ChannelSatisfiesFilters(&plugin, "test-model", []filterdto.ChannelFilter{identity})
+		anotherCopy := plugin
+		second, _ := ChannelSatisfiesFilters(&anotherCopy, "test-model", []filterdto.ChannelFilter{identity})
+		assert.True(t, first)
+		assert.False(t, second)
+		assert.Equal(t, &partial, plugin.Setting)
+	}
+	// Submission retains its existing repair behavior.
+	channel.GetSetting()
+	channel.GetOtherSettings()
+	var repaired Channel
+	require.NoError(t, DB.First(&repaired, channel.Id).Error)
+	assert.Nil(t, repaired.Setting)
+	assert.Equal(t, "{}", repaired.OtherSettings)
 }
 
 func TestPeekNextEnabledKeyPreservesPollingPosition(t *testing.T) {

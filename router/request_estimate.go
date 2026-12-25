@@ -11,17 +11,16 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http/httpguts"
 )
@@ -105,6 +104,9 @@ func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 	default:
 		return nil, http.StatusUnsupportedMediaType
 	}
+	// The billing expression reads Header, while the decoders use ContentLength.
+	// Reconstruct both from the target bytes, never from a client-supplied length.
+	header.Set("Content-Length", strconv.Itoa(len(body)))
 	req := &http.Request{
 		Method: e.Method, URL: target, RequestURI: target.RequestURI(), Header: header, Body: io.NopCloser(bytes.NewReader(body)),
 		ContentLength: int64(len(body)), RemoteAddr: outer.RemoteAddr, Host: outer.Host, TLS: outer.TLS,
@@ -181,7 +183,6 @@ func estimateRouter() *gin.Engine {
 		c.Keys = maps.Clone(state.outer.Keys)
 		c.Set(common.KeyRequestBody, nil)
 		common.SetContextKey(c, constant.ContextKeyRequestEstimate, true)
-		service.GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterReadableSettings})
 		defer func() {
 			if c.Request.MultipartForm != nil {
 				_ = c.Request.MultipartForm.RemoveAll()
