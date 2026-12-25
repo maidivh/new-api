@@ -317,6 +317,10 @@ func PrepareTaskPluginRoute() gin.HandlerFunc {
 			}
 		}
 		if len(queries) > 0 {
+			if common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) {
+				c.AbortWithStatus(http.StatusUnprocessableEntity)
+				return
+			}
 			query, err := selectTaskPluginQuery(common.GetContextKeyInt(c, constant.ContextKeyUserId), queries, len(eligible) > 1, collectQuery)
 			if err != nil {
 				abortTaskPluginRouteError(c, http.StatusInternalServerError)

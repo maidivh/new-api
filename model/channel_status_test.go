@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	filterdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/glebarez/sqlite"
@@ -134,6 +135,52 @@ func setupChannelStatusTest(t *testing.T) {
 	t.Cleanup(func() {
 		common.MemoryCacheEnabled = memoryCacheEnabled
 	})
+}
+
+func TestEstimateRejectsUnreadableChannelSettingsWithoutRepair(t *testing.T) {
+	setupChannelStatusTest(t)
+	invalid := "not JSON"
+	channel := Channel{
+		Type: constant.ChannelTypeTaskPlugin, Name: "estimate", Key: "a", Setting: &invalid,
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+	ok, _ := ChannelSatisfiesFilters(&channel, "test-model", []filterdto.ChannelFilter{
+		{Kind: filterdto.FilterTaskPluginIdentity, TaskPluginKey: "test"},
+		{Kind: filterdto.FilterReadableSettings},
+	})
+	assert.False(t, ok)
+	assert.Equal(t, &invalid, channel.Setting)
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, &invalid, stored.Setting)
+}
+
+func TestPeekNextEnabledKeyPreservesPollingPosition(t *testing.T) {
+	setupChannelStatusTest(t)
+	channel := Channel{
+		Name: "estimate", Key: "a\nb\nc", Status: common.ChannelStatusEnabled,
+		ChannelInfo: ChannelInfo{
+			IsMultiKey: true, MultiKeySize: 3, MultiKeyMode: constant.MultiKeyModePolling,
+			MultiKeyPollingIndex: 1, MultiKeyStatusList: map[int]int{1: common.ChannelStatusAutoDisabled},
+		},
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+	for range 2 {
+		key, index, keyErr := channel.PeekNextEnabledKey()
+		require.Nil(t, keyErr)
+		assert.Equal(t, "c", key)
+		assert.Equal(t, 2, index)
+		assert.Equal(t, 1, channel.ChannelInfo.MultiKeyPollingIndex)
+	}
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, 1, stored.ChannelInfo.MultiKeyPollingIndex)
+	key, index, keyErr := channel.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "c", key)
+	assert.Equal(t, 2, index)
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, 0, stored.ChannelInfo.MultiKeyPollingIndex)
 }
 
 func TestUpdateChannelStatusPersistsMultiKeyState(t *testing.T) {

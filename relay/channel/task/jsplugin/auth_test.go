@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -50,7 +51,9 @@ func TestOAuth2JWTContextDoesNotExposeServiceAccountKey(t *testing.T) {
 	pluginAuthCache = sync.Map{}
 	original := acquireAccessToken
 	t.Cleanup(func() { acquireAccessToken = original; pluginAuthCache = sync.Map{} })
+	exchanges := 0
 	acquireAccessToken = func(_ vertexcore.Credentials, _ string) (string, error) {
+		exchanges++
 		return "access-token", nil
 	}
 	credentials, err := common.Marshal(vertexcore.Credentials{ProjectID: "project", ClientEmail: "a@example.com", PrivateKey: "secret"})
@@ -73,10 +76,67 @@ export function parseTaskResult(){return {status:"SUCCESS"}}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
 	c.Set("task_request", relaycommon.TaskSubmitReq{Prompt: "p"})
+	common.SetContextKey(c, constant.ContextKeyRequestEstimate, true)
+	require.NotNil(t, adaptor.ValidateRequestAndSetAction(c, info))
+	assert.Zero(t, exchanges)
+	common.SetContextKey(c, constant.ContextKeyRequestEstimate, false)
 	require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
 	req := httptest.NewRequest(http.MethodPost, "https://provider.example/submit", nil)
 	require.NoError(t, adaptor.BuildRequestHeader(c, req, info))
 	assert.Equal(t, "Bearer access-token", req.Header.Get("Authorization"))
+}
+
+func TestTaskEstimateKeepsCredentialsAndBlocksDriverFetch(t *testing.T) {
+	useCredentialTestDB(t, &model.Channel{})
+	upstream := newTaskUpstream(t)
+	const key = "estimate-credential"
+	source := strings.ReplaceAll(credentialTaskPlugin, "%KEY%", key)
+	source = strings.Replace(source, "export function buildSubmitRequest(ctx) {", `export function buildSubmitRequest(ctx) {
+  if (ctx.requestBody.lookup) {
+    try { utils.fetch({url:ctx.baseUrl + "/lookup"}); } catch (e) {}
+  }`, 1)
+	plugin, err := pluginruntime.DefaultRegistry.Register(source, pluginruntime.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pluginruntime.DefaultRegistry.Unregister(key) })
+	login, err := pluginruntime.Credential{Plugin: key, NeedsLogin: true}.Line()
+	require.NoError(t, err)
+	fresh := taskCredentialLine(t, key, "access", "account", 0)
+	expiring := taskCredentialLine(t, key, "access", "account", time.Now().Add(time.Second).Unix())
+	for _, tc := range []struct {
+		name, line string
+		lookup, ok bool
+	}{
+		{"usable", fresh, false, true},
+		{"refresh required", expiring, false, false},
+		{"login required", login, false, false},
+		{"caught fetch error", fresh, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := insertCredentialChannel(t, key, upstream.URL, tc.line, false)
+			info := credentialTaskInfo(upstream.URL, tc.line, constant.ChannelTypeTaskPlugin)
+			info.ChannelId = stored.Id
+			adaptor := New(plugin)
+			adaptor.Init(info)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+			c.Set("task_request", map[string]any{"prompt": "test", "lookup": tc.lookup})
+			common.SetContextKey(c, constant.ContextKeyRequestEstimate, true)
+			taskErr := adaptor.ValidateRequestAndSetAction(c, info)
+			if tc.ok {
+				require.Nil(t, taskErr)
+			} else {
+				require.NotNil(t, taskErr)
+				assert.Equal(t, "plugin_request_invalid", taskErr.Code)
+			}
+			got, err := model.GetChannelById(stored.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, tc.line, got.Key)
+			assert.Equal(t, common.ChannelStatusEnabled, got.Status)
+		})
+	}
+	upstream.mu.Lock()
+	defer upstream.mu.Unlock()
+	assert.Empty(t, upstream.requests)
 }
 
 func TestUpstreamContextsUseGatewayBearerOnNewAPIChannels(t *testing.T) {

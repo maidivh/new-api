@@ -325,6 +325,167 @@
         ]
       }
     },
+    "/v1/requests/estimate": {
+      "post": {
+        "summary": "试算图片、视频和任务请求的预扣额度",
+        "description": "使用外层 Bearer 令牌和当前渠道配置，按正式请求首次尝试的计费规则试算。返回该次尝试在余额优化前的预计最高预扣额度。试算不扣费、不提交任务，也不锁定渠道或价格。重试、配置变动和实际用量都可能改变费用。\n\n支持 POST /v1/images/generations、/v1/images/edits、/v1/videos、/v1/video/generations、/v1/tasks/{key} 和已注册的插件提交路由。无法离线完成的文件上传、插件网络请求或凭据刷新会导致试算失败。暂不支持聊天、查询和视频 remix。\n\n独立按用户限流，默认每分钟 60 次，可通过 REQUEST_ESTIMATE_RATE_LIMIT 设置。",
+        "operationId": "estimateRequestCost",
+        "tags": [
+          "图片生成",
+          "视频生成"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "method",
+                  "path"
+                ],
+                "properties": {
+                  "method": {
+                    "type": "string",
+                    "enum": [
+                      "POST",
+                      "PUT",
+                      "PATCH"
+                    ],
+                    "description": "目标接口注册的提交方法。"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "站内请求路径，可带查询参数，不能包含域名或认证密钥。"
+                  },
+                  "headers": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "description": "目标请求头，值为字符串数组。Content-Type 默认为 application/json。认证和来源地址请求头不会传入。"
+                  },
+                  "body": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "原请求的 JSON 对象，与 body_base64 二选一。"
+                  },
+                  "body_base64": {
+                    "type": "string",
+                    "format": "byte",
+                    "description": "原请求体的标准 Base64 编码。表单需在 headers 中声明原 Content-Type，multipart/form-data 还须包含对应的 boundary。"
+                  }
+                },
+                "oneOf": [
+                  {
+                    "required": [
+                      "body"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "body_base64"
+                    ]
+                  }
+                ]
+              },
+              "example": {
+                "method": "POST",
+                "path": "/v1/videos",
+                "body": {
+                  "model": "happywan",
+                  "prompt": "一只红色风筝",
+                  "seconds": 5
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "试算成功，示例金额仅供说明。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "quota",
+                    "amount",
+                    "currency",
+                    "model",
+                    "group"
+                  ],
+                  "properties": {
+                    "quota": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "预计预扣额度，单位为系统内部额度。"
+                    },
+                    "amount": {
+                      "type": "string",
+                      "description": "按系统每美元额度换算的十进制金额。"
+                    },
+                    "currency": {
+                      "type": "string",
+                      "enum": [
+                        "USD"
+                      ]
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "请求模型。"
+                    },
+                    "group": {
+                      "type": "string",
+                      "description": "本次试算使用的分组。"
+                    }
+                  }
+                },
+                "example": {
+                  "quota": 30000,
+                  "amount": "0.06",
+                  "currency": "USD",
+                  "model": "happywan",
+                  "group": "default"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数错误或无法完成计价。"
+          },
+          "401": {
+            "description": "令牌无效或过期。"
+          },
+          "403": {
+            "description": "用户、IP、分组或模型无访问权限。"
+          },
+          "413": {
+            "description": "请求体过大。"
+          },
+          "415": {
+            "description": "不支持的请求格式。"
+          },
+          "422": {
+            "description": "暂不支持此操作的试算。"
+          },
+          "429": {
+            "description": "超过试算频率限制。"
+          },
+          "503": {
+            "description": "没有可用渠道或服务暂时不可用。"
+          }
+        }
+      }
+    },
     "/v1/images/generations": {
       "post": {
         "summary": "生成图像(qwen-image)",

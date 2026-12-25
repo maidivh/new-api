@@ -3,6 +3,7 @@ package constant
 type ContextKey string
 
 const (
+	ContextKeyRequestEstimate ContextKey = "request_estimate"
 	ContextKeyTokenCountMeta  ContextKey = "token_count_meta"
 	ContextKeyPromptTokens    ContextKey = "prompt_tokens"
 	ContextKeyEstimatedTokens ContextKey = "estimated_tokens"

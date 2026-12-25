@@ -10,6 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -624,7 +625,7 @@ func ShouldSkipRetryAfterChannelAffinityFailure(c *gin.Context) bool {
 }
 
 func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
-	if c == nil {
+	if c == nil || common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) {
 		return false
 	}
 	cacheKey, _, ok := getChannelAffinityContext(c)
@@ -656,7 +657,7 @@ func ShouldKeepChannelAffinityOnChannelDisabled() bool {
 }
 
 func MarkChannelAffinityUsed(c *gin.Context, selectedGroup string, channelID int) {
-	if c == nil || channelID <= 0 {
+	if c == nil || channelID <= 0 || common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) {
 		return
 	}
 	meta, ok := getChannelAffinityMeta(c)
@@ -702,7 +703,7 @@ func AppendChannelAffinityAdminInfo(c *gin.Context, other *model.LogOther) {
 }
 
 func RecordChannelAffinity(c *gin.Context, channelID int) {
-	if channelID <= 0 {
+	if c == nil || channelID <= 0 || common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) {
 		return
 	}
 	setting := operation_setting.GetChannelAffinitySetting()

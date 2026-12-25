@@ -19,9 +19,13 @@ type cachedAuth struct {
 var pluginAuthCache sync.Map
 var acquireAccessToken = vertexcore.AcquireAccessToken
 
-func resolveAuth(meta pluginruntime.AuthMeta, apiKey, proxy string) (map[string]any, error) {
+func staticTaskAuth(meta pluginruntime.AuthMeta) bool {
 	typeName := strings.TrimSpace(meta.Type)
-	if typeName == "" || typeName == "none" || typeName == "api_key" {
+	return typeName == "" || typeName == "none" || typeName == "api_key"
+}
+
+func resolveAuth(meta pluginruntime.AuthMeta, apiKey, proxy string) (map[string]any, error) {
+	if staticTaskAuth(meta) {
 		return map[string]any{"authHeader": apiKey}, nil
 	}
 	cacheKey := apiKey + "\x00" + proxy

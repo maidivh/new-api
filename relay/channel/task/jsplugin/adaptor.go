@@ -50,6 +50,7 @@ const maxTaskPluginPersistedJSONBytes = 1 << 20
 type TaskAdaptor struct {
 	plugin         *pluginruntime.LoadedPlugin
 	info           *relaycommon.RelayInfo
+	estimating     bool
 	submit         *requestDescriptor
 	routeRequest   *pluginruntime.RouteRequestContext
 	requestHeaders map[string]string
@@ -163,6 +164,10 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		}
 	}
 	if _, err := a.buildSubmit(c, info); err != nil {
+		if a.estimating {
+			// A driver may throw with its credentials in the error text.
+			return service.TaskErrorWrapperLocal(errors.New("task request cannot be estimated"), "plugin_request_invalid", http.StatusBadRequest)
+		}
 		// utils.fetch failures in the build hook name the host fetched: the
 		// channel base URL or one of the plugin's allowed hosts, which an
 		// installed plugin may point at private hosts.
@@ -1412,7 +1417,7 @@ func (a *TaskAdaptor) applyUpstreamCredentials(ctx map[string]any, channelType i
 	}
 	ctx["auth"] = auth
 	ctx["authHeader"] = auth["authHeader"]
-	if a.plugin.Meta.Auth.Type == "" || a.plugin.Meta.Auth.Type == "none" || a.plugin.Meta.Auth.Type == "api_key" {
+	if staticTaskAuth(a.plugin.Meta.Auth) {
 		ctx["apiKey"] = key
 	}
 	return nil
@@ -1424,6 +1429,12 @@ func (a *TaskAdaptor) applyUpstreamCredentials(ctx map[string]any, channelType i
 func (a *TaskAdaptor) applyChannelContext(ctx map[string]any, channelType int) {
 	ctx["config"] = map[string]any{}
 	if a.info == nil || !a.info.HasChannelMeta() || a.info.ChannelId == 0 || channelType == constant.ChannelTypeNewAPI {
+		return
+	}
+	if a.estimating && channelType == constant.ChannelTypeTaskPlugin {
+		// Use the selected settings. GetOtherSettings may repair malformed
+		// stored settings, which an estimate must never write.
+		ctx["config"] = pluginruntime.RawJSON(a.plugin.ChannelConfigFor(a.info.ChannelOtherSettings.PluginConfig))
 		return
 	}
 	channel, err := model.CacheGetChannel(a.info.ChannelId)
@@ -1441,6 +1452,7 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 	if a.submit != nil {
 		return a.submit, nil
 	}
+	a.estimating = common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate)
 	if info.HasChannelMeta() {
 		if err := a.useFreshSubmitCredential(c, info); err != nil {
 			return nil, err
@@ -1450,10 +1462,16 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 	// buildSubmitRequest runs before quota is reserved, so a failed fetch
 	// costs nothing; requests that start vendor work stay the descriptor.
 	fetchContext := c.Request.Context()
-	if info.HasChannelMeta() {
+	var fetched func() bool
+	if a.estimating {
+		fetchContext, fetched = service.WithoutPluginFetch(fetchContext)
+	} else if info.HasChannelMeta() {
 		fetchContext = pluginruntime.WithFetcher(fetchContext, a.hookFetcher(info.ChannelBaseUrl, info.ChannelSetting.Proxy))
 	}
 	descriptor, err := a.plugin.CallRequestDescriptor(fetchContext, "buildSubmitRequest", a.submitContext(c, info))
+	if fetched != nil && fetched() {
+		return nil, errors.New("task pricing requires a plugin fetch")
+	}
 	if err != nil {
 		reason := "hook_failed"
 		var invalid *pluginruntime.ResultError

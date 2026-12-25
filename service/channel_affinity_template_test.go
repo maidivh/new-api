@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -280,6 +281,9 @@ func TestClearCurrentChannelAffinityCache(t *testing.T) {
 	})
 	require.True(t, ShouldSkipRetryAfterChannelAffinityFailure(ctx))
 
+	common.SetContextKey(ctx, constant.ContextKeyRequestEstimate, true)
+	assert.False(t, ClearCurrentChannelAffinityCache(ctx))
+	common.SetContextKey(ctx, constant.ContextKeyRequestEstimate, false)
 	deleted := ClearCurrentChannelAffinityCache(ctx)
 	require.True(t, deleted)
 	_, found, err := cache.Get(cacheKeySuffix)
@@ -466,7 +470,14 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 				transformed, applied := ApplyChannelAffinityOverrideTemplate(ctx, nil)
 				assert.True(t, applied, "session behavior does not disable request transforms")
 				assert.EqualValues(t, 0, transformed["temperature"])
-				if expected == "off" {
+				if expected != "off" {
+					common.SetContextKey(ctx, constant.ContextKeyRequestEstimate, true)
+					RecordChannelAffinity(ctx, 9)
+					cached, found, err := cache.Get(cacheKey)
+					require.NoError(t, err)
+					require.True(t, found)
+					assert.Equal(t, 1, cached, "estimates must not replace an existing binding")
+				} else {
 					ctx.Set("channel_id", 9)
 					RecordChannelAffinity(ctx, 9)
 					cached, found, err := cache.Get(cacheKey)

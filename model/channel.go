@@ -217,6 +217,16 @@ func (channel *Channel) GetKeys() []string {
 }
 
 func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
+	return channel.nextEnabledKey(true)
+}
+
+// PeekNextEnabledKey applies the same disabled-key checks and locking as a
+// relay attempt, without moving or persisting its polling position.
+func (channel *Channel) PeekNextEnabledKey() (string, int, *types.NewAPIError) {
+	return channel.nextEnabledKey(false)
+}
+
+func (channel *Channel) nextEnabledKey(advance bool) (string, int, *types.NewAPIError) {
 	// If not in multi-key mode, return the original key string directly.
 	if !channel.ChannelInfo.IsMultiKey {
 		return channel.Key, 0, nil
@@ -271,16 +281,6 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 		if err != nil {
 			return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 		}
-		defer func() {
-			if common.DebugEnabled {
-				logger.LogDebug(nil, "channel %d polling index: %d", channel.Id, channel.ChannelInfo.MultiKeyPollingIndex)
-			}
-			if !common.MemoryCacheEnabled {
-				_ = channel.SaveChannelInfo()
-			} else {
-				// CacheUpdateChannel(channel)
-			}
-		}()
 		// Start from the saved polling index and look for the next enabled key
 		start := channelInfo.MultiKeyPollingIndex
 		if start < 0 || start >= len(keys) {
@@ -289,8 +289,15 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 		for i := range keys {
 			idx := (start + i) % len(keys)
 			if getStatus(idx) == common.ChannelStatusEnabled {
-				// update polling index for next call (point to the next position)
-				channel.ChannelInfo.MultiKeyPollingIndex = (idx + 1) % len(keys)
+				if advance {
+					channel.ChannelInfo.MultiKeyPollingIndex = (idx + 1) % len(keys)
+					if common.DebugEnabled {
+						logger.LogDebug(nil, "channel %d polling index: %d", channel.Id, channel.ChannelInfo.MultiKeyPollingIndex)
+					}
+					if !common.MemoryCacheEnabled {
+						_ = channel.SaveChannelInfo()
+					}
+				}
 				return keys[idx], idx, nil
 			}
 		}

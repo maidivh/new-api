@@ -3,12 +3,15 @@ package model
 import (
 	"slices"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 )
 
 var filterEvalOrder = []dto.ChannelFilterKind{
+	dto.FilterReadableSettings,
 	dto.FilterRequestPath,
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
@@ -91,6 +94,13 @@ func candidatePassesKindFilters(ch *Channel, exists bool, modelName string, kind
 
 func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilter) bool {
 	switch filter.Kind {
+	case dto.FilterReadableSettings:
+		// Estimates must reject corrupt settings before any other filter can
+		// call GetSetting or GetOtherSettings, which repair them in storage.
+		if ch.Setting != nil && *ch.Setting != "" && common.UnmarshalJsonStr(*ch.Setting, &kitdto.ChannelSettings{}) != nil {
+			return false
+		}
+		return ch.OtherSettings == "" || common.UnmarshalJsonStr(ch.OtherSettings, &kitdto.ChannelOtherSettings{}) == nil
 	case dto.FilterRequestPath:
 		if filter.RequestPath == "" {
 			return true
