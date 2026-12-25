@@ -809,6 +809,7 @@ export const ModelPricingEditorPanel = forwardRef<
       requestRuleExpr
     )
     setPluginExpressions((current) => {
+      if (!inheritedExpression) return current
       const next = { ...current }
       for (const variant of pluginVariants ?? []) {
         if (!variant.stale && !Object.hasOwn(next, variant.plugin_key)) {

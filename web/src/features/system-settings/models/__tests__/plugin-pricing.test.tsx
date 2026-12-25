@@ -398,13 +398,59 @@ it('clears dirty state after restoring an override in a different key order', as
   expect(dirty).toHaveBeenLastCalledWith(false)
 })
 
-it('opens task expression pricing when only provider metadata supplies a schema', async () => {
+it('opens token pricing for an unpriced relay with no task fields', async () => {
+  const { ref } = renderEditor({ name: 'chat', billingMode: 'per-token' }, [
+    {
+      plugin_key: 'mixed',
+      plugin_name: 'Mixed',
+      usage_schema: {},
+      relay: true,
+      configured: '',
+      effective: '',
+      compatible: false,
+    },
+  ])
+  const user = userEvent.setup()
+  const input = screen.getByRole('textbox', { name: 'Input price' })
+  await user.clear(input)
+  await user.type(input, '2')
+  const draft = await ref.current?.commitDraft()
+  expect(draft?.billingExpr).toBe('tier("base", p * 2 + c * 0)')
+  expect(draft?.pluginBillingExpr).toEqual({})
+})
+
+it('does not create an empty provider price when switching an unpriced task to ordinary pricing', async () => {
+  const { ref } = renderEditor({ name: 'task', billingMode: 'per-token' }, [
+    {
+      plugin_key: 'task',
+      plugin_name: 'Task',
+      usage_schema: {},
+      configured: '',
+      effective: '',
+      compatible: false,
+    },
+  ])
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('tab', { name: 'Ordinary price' }))
+  await user.click(
+    screen.getByRole('button', { name: 'Configure ordinary pricing' })
+  )
+  const input = screen.getByRole('textbox', { name: 'Input price' })
+  await user.clear(input)
+  await user.type(input, '2')
+  const draft = await ref.current?.commitDraft()
+  expect(draft?.billingExpr).toBe('tier("base", p * 2 + c * 0)')
+  expect(draft?.pluginBillingExpr).toEqual({})
+})
+
+it('opens task pricing when a relay provider supplies task fields', async () => {
   renderEditor(
     { name: 'shared', billingMode: 'per-token' },
     ['alpha', 'beta'].map((key) => ({
       plugin_key: key,
       plugin_name: key,
       usage_schema: { seconds: { type: 'number', unit: 'second' } },
+      relay: true,
       configured: '',
       effective: '',
       compatible: false,

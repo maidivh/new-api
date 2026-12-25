@@ -97,7 +97,14 @@ export function usesTaskModelPricing(
   const compiled = compileBillingExpression(data?.billingExpr ?? '')
   if (compiled.status === 'ready' && compiled.functions.has('u')) return true
   if (!schema) return false
-  if (!data?.billingExpr?.trim()) return true
+  if (!data?.billingExpr?.trim()) {
+    // A mixed plugin can relay a model without declaring any task usage
+    // for it. An empty schema alone cannot supply a task price editor.
+    return (
+      Object.keys(schema).length > 0 ||
+      !variants.some((variant) => !variant.stale && variant.relay)
+    )
+  }
   // fixed() and chat request quantities are ordinary prices: they never price
   // a task.
   if (
