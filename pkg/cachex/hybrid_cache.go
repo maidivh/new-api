@@ -78,10 +78,6 @@ func (c *HybridCache[V]) memCache() *hot.HotCache[string, V] {
 }
 
 func (c *HybridCache[V]) Get(key string) (value V, found bool, err error) {
-	return c.get(key, false)
-}
-
-func (c *HybridCache[V]) get(key string, peek bool) (value V, found bool, err error) {
 	full := c.ns.FullKey(key)
 	if full == "" {
 		var zero V
@@ -109,10 +105,6 @@ func (c *HybridCache[V]) get(key string, peek bool) (value V, found bool, err er
 		return zero, false, e
 	}
 
-	if peek {
-		value, found = c.memCache().Peek(full)
-		return value, found, nil
-	}
 	return c.memCache().Get(full)
 }
 
@@ -315,10 +307,36 @@ func (c TimedCodec[V]) Decode(s string) (TimedValue[V], error) {
 // per-key TTLs and no jitter or stale-while-revalidate window.
 type PeekableHybridCache[V any] struct {
 	*HybridCache[TimedValue[V]]
+	peekRedis *redis.Client
 }
 
 func NewPeekableHybridCache[V any](cfg HybridCacheConfig[TimedValue[V]]) *PeekableHybridCache[V] {
-	return &PeekableHybridCache[V]{NewHybridCache(cfg)}
+	c := &PeekableHybridCache[V]{HybridCache: NewHybridCache(cfg)}
+	if cfg.Redis != nil {
+		// NO-TOUCH is connection-local. Never toggle it on a connection
+		// used for normal requests, even temporarily or inside a pipeline.
+		opt := *cfg.Redis.Options()
+		opt.MinIdleConns = 0
+		init := opt.OnConnect
+		opt.OnConnect = func(ctx context.Context, conn *redis.Conn) error {
+			if init != nil {
+				if err := init(ctx, conn); err != nil {
+					return err
+				}
+			}
+			return conn.Process(ctx, redis.NewStatusCmd(ctx, "CLIENT", "NO-TOUCH", "ON"))
+		}
+		c.peekRedis = redis.NewClient(&opt)
+	}
+	return c
+}
+
+// Close releases only the cache's private reader. The caller owns cfg.Redis.
+func (c *PeekableHybridCache[V]) Close() error {
+	if c.peekRedis != nil {
+		return c.peekRedis.Close()
+	}
+	return nil
 }
 
 func (c *PeekableHybridCache[V]) SetWithTTL(key string, v V, ttl time.Duration) error {
@@ -335,10 +353,32 @@ func (c *PeekableHybridCache[V]) Get(key string) (V, bool, error) {
 }
 
 func (c *PeekableHybridCache[V]) Peek(key string) (V, bool, error) {
-	entry, found, err := c.get(key, true)
-	if found && !entry.expiresAt.IsZero() && time.Now().After(entry.expiresAt) {
-		var zero V
+	var zero V
+	full := c.FullKey(key)
+	if full == "" {
 		return zero, false, nil
 	}
-	return entry.value, found, err
+	if c.redisOn() {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultRedisOpTimeout)
+		defer cancel()
+		// PTTL does not promote the key. A confirmed miss needs no
+		// NO-TOUCH support, even on older Redis servers.
+		if ttl, err := c.redis.PTTL(ctx, full).Result(); err == nil && ttl == -2 {
+			return zero, false, nil
+		}
+		raw, err := c.peekRedis.Get(ctx, full).Result()
+		if errors.Is(err, redis.Nil) {
+			return zero, false, nil
+		}
+		if err != nil {
+			return zero, false, err
+		}
+		entry, err := c.redisCodec.Decode(raw)
+		return entry.value, err == nil, err
+	}
+	entry, found := c.memCache().Peek(full)
+	if found && !entry.expiresAt.IsZero() && time.Now().After(entry.expiresAt) {
+		return zero, false, nil
+	}
+	return entry.value, found, nil
 }

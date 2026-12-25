@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +19,10 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/samber/hot"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -278,6 +283,87 @@ func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, 9528, stored)
+}
+
+func TestChannelAffinityEstimateRedisReadIsolation(t *testing.T) {
+	setting := operation_setting.GetChannelAffinitySetting()
+	saved, previousCache := *setting, getChannelAffinityCache()
+	t.Cleanup(func() {
+		*setting = saved
+		channelAffinityCache = previousCache
+	})
+	rule := operation_setting.ChannelAffinityRule{
+		Name: "image", ModelRegex: []string{"^image$"}, SessionMode: "strict",
+		KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
+	}
+	setting.Enabled = true
+	setting.Rules = []operation_setting.ChannelAffinityRule{rule}
+
+	for _, tc := range []struct{ name, rejection string }{
+		{"supported", ""},
+		{"older server", "ERR unknown subcommand 'NO-TOUCH'"},
+		{"restricted user", "NOPERM command not allowed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := miniredis.RunT(t)
+			// miniredis does not implement CLIENT NO-TOUCH or LRU.
+			// Track reads that would promote the binding, per connection.
+			var protected sync.Map
+			var promotions atomic.Int32
+			s.Server().SetPreHook(func(peer *server.Peer, cmd string, args ...string) bool {
+				if cmd == "CLIENT" && len(args) == 2 && strings.EqualFold(args[0], "NO-TOUCH") {
+					if tc.rejection != "" {
+						peer.WriteError(tc.rejection)
+						return true
+					}
+					if strings.EqualFold(args[1], "ON") {
+						protected.Store(peer, true)
+					} else {
+						protected.Delete(peer)
+					}
+					peer.WriteOK()
+					return true
+				}
+				if _, ok := protected.Load(peer); cmd == "GET" && !ok {
+					promotions.Add(1)
+				}
+				return false
+			})
+			client := redis.NewClient(&redis.Options{Addr: s.Addr(), DB: 3, PoolSize: 1})
+			t.Cleanup(func() { require.NoError(t, client.Close()) })
+			cache := cachex.NewPeekableHybridCache(cachex.HybridCacheConfig[cachex.TimedValue[int]]{
+				Namespace: channelAffinityCacheNamespace, Redis: client,
+				RedisCodec: cachex.TimedCodec[int]{ValueCodec: cachex.IntCodec{}},
+			})
+			t.Cleanup(func() { require.NoError(t, cache.Close()) })
+			channelAffinityCache = cache
+			key := buildChannelAffinityCacheKeySuffix(rule, "image", "default", "A")
+			require.NoError(t, cache.SetWithTTL(key, 21, time.Minute))
+			lookup := func(estimate bool, wantID, status int) {
+				t.Helper()
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+				c.Request.Header.Set("X-Session", "A")
+				common.SetContextKey(c, constant.ContextKeyRequestEstimate, estimate)
+				id, found := GetPreferredChannelByAffinity(c, "image", "default")
+				assert.Equal(t, status, w.Code)
+				assert.Equal(t, wantID, id)
+				assert.Equal(t, wantID != 0, found)
+			}
+			if tc.rejection == "" {
+				lookup(true, 21, http.StatusOK)
+			} else {
+				lookup(true, 0, http.StatusUnprocessableEntity)
+			}
+			assert.Zero(t, promotions.Load())
+			assert.Equal(t, time.Minute, s.DB(3).TTL(cache.FullKey(key)))
+			lookup(false, 21, http.StatusOK)
+			assert.EqualValues(t, 1, promotions.Load())
+			s.FastForward(time.Minute)
+			lookup(true, 0, http.StatusOK)
+		})
+	}
 }
 
 func TestChannelAffinityEstimatePreservesLRUAndChecksExpiry(t *testing.T) {

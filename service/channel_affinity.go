@@ -3,6 +3,7 @@ package service
 import (
 	"hash/fnv"
 	"maps"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -606,7 +607,8 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		}
 		cache := getChannelAffinityCache()
 		lookup := cache.Get
-		if common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) {
+		estimate := common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate)
+		if estimate {
 			if cleared := c.GetStringSlice(ginKeyChannelAffinityCleared); len(cleared) > 0 && slices.Contains(cleared, cache.FullKey(cacheKeySuffix)) {
 				return 0, false
 			}
@@ -614,6 +616,12 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		}
 		channelID, found, err := lookup(cacheKeySuffix)
 		if err != nil {
+			// A failed read is not a cache miss. Falling back to another
+			// channel could quote a different group or image quantity.
+			if estimate {
+				c.AbortWithStatus(http.StatusUnprocessableEntity)
+				return 0, false
+			}
 			common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", cacheKeyFull, err))
 			return 0, false
 		}
