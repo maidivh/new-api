@@ -13,10 +13,12 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/cachex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/samber/hot"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -276,6 +278,60 @@ func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, 9528, stored)
+}
+
+func TestChannelAffinityEstimatePreservesLRUAndChecksExpiry(t *testing.T) {
+	rule := operation_setting.ChannelAffinityRule{
+		Name:        "image-session",
+		ModelRegex:  []string{"^image$"},
+		SessionMode: "strict",
+		KeySources:  []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Client-Trace"}},
+	}
+	setting := operation_setting.GetChannelAffinitySetting()
+	previous, previousCache := *setting, getChannelAffinityCache()
+	t.Cleanup(func() {
+		*setting = previous
+		channelAffinityCache = previousCache
+	})
+	setting.Enabled = true
+	setting.Rules = []operation_setting.ChannelAffinityRule{rule}
+	channelAffinityCache = cachex.NewPeekableHybridCache(cachex.HybridCacheConfig[cachex.TimedValue[int]]{
+		Namespace: channelAffinityCacheNamespace,
+		Memory: func() *hot.HotCache[string, cachex.TimedValue[int]] {
+			return hot.NewHotCache[string, cachex.TimedValue[int]](hot.LRU, 2).Build()
+		},
+	})
+	bind := func(session string, id int, ttl time.Duration) {
+		t.Helper()
+		key := buildChannelAffinityCacheKeySuffix(rule, "image", "default", session)
+		require.NoError(t, channelAffinityCache.SetWithTTL(key, id, ttl))
+	}
+	lookup := func(session string, estimate bool) (int, bool) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		c.Request.Header.Set("X-Client-Trace", session)
+		common.SetContextKey(c, constant.ContextKeyRequestEstimate, estimate)
+		return GetPreferredChannelByAffinity(c, "image", "default")
+	}
+	for _, estimate := range []bool{true, false} {
+		require.NoError(t, channelAffinityCache.Purge())
+		bind("A", 1, time.Minute)
+		bind("B", 2, time.Minute)
+		id, found := lookup("A", estimate)
+		require.True(t, found)
+		require.Equal(t, 1, id)
+		bind("C", 3, time.Minute)
+		// Only a real request for A should evict B when C arrives.
+		_, found = lookup("B", false)
+		assert.Equal(t, estimate, found, "estimate=%t", estimate)
+		_, found = lookup("A", false)
+		assert.Equal(t, !estimate, found, "estimate=%t", estimate)
+	}
+
+	// The expired binding is still present until hot's next cleanup.
+	bind("C", 4, -time.Nanosecond)
+	_, found := lookup("C", true)
+	assert.False(t, found)
 }
 
 func TestClearCurrentChannelAffinityCache(t *testing.T) {

@@ -37,7 +37,7 @@ const (
 
 var (
 	channelAffinityCacheOnce sync.Once
-	channelAffinityCache     *cachex.HybridCache[int]
+	channelAffinityCache     *cachex.PeekableHybridCache[int]
 
 	channelAffinityUsageCacheStatsOnce  sync.Once
 	channelAffinityUsageCacheStatsCache *cachex.HybridCache[ChannelAffinityUsageCacheCounters]
@@ -81,7 +81,7 @@ type ChannelAffinityCacheStats struct {
 	CacheAlgo     string         `json:"cache_algo"`
 }
 
-func getChannelAffinityCache() *cachex.HybridCache[int] {
+func getChannelAffinityCache() *cachex.PeekableHybridCache[int] {
 	channelAffinityCacheOnce.Do(func() {
 		setting := operation_setting.GetChannelAffinitySetting()
 		capacity := setting.MaxEntries
@@ -93,15 +93,15 @@ func getChannelAffinityCache() *cachex.HybridCache[int] {
 			defaultTTLSeconds = 3600
 		}
 
-		channelAffinityCache = cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
+		channelAffinityCache = cachex.NewPeekableHybridCache(cachex.HybridCacheConfig[cachex.TimedValue[int]]{
 			Namespace: cachex.Namespace(channelAffinityCacheNamespace),
 			Redis:     common.RDB,
 			RedisEnabled: func() bool {
 				return common.RedisEnabled && common.RDB != nil
 			},
-			RedisCodec: cachex.IntCodec{},
-			Memory: func() *hot.HotCache[string, int] {
-				return hot.NewHotCache[string, int](hot.LRU, capacity).
+			RedisCodec: cachex.TimedCodec[int]{ValueCodec: cachex.IntCodec{}},
+			Memory: func() *hot.HotCache[string, cachex.TimedValue[int]] {
+				return hot.NewHotCache[string, cachex.TimedValue[int]](hot.LRU, capacity).
 					WithTTL(time.Duration(defaultTTLSeconds) * time.Second).
 					WithJanitor().
 					Build()
@@ -536,8 +536,10 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		path = c.Request.URL.Path
 	}
 	userAgent := ""
+	var headerAvailable func(string) bool
 	if c != nil && c.Request != nil {
 		userAgent = c.Request.UserAgent()
+		headerAvailable, _ = common.GetContextKeyType[func(string) bool](c, constant.ContextKeyEstimateHeaderAvailable)
 	}
 
 	for _, rule := range setting.Rules {
@@ -547,12 +549,20 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		if len(rule.PathRegex) > 0 && !match.Regex.Any(path, rule.PathRegex) {
 			continue
 		}
-		if len(rule.UserAgentInclude) > 0 && !matchAnyIncludeFold(rule.UserAgentInclude, userAgent) {
-			continue
+		if len(rule.UserAgentInclude) > 0 {
+			if headerAvailable != nil && !headerAvailable("User-Agent") {
+				return 0, false
+			}
+			if !matchAnyIncludeFold(rule.UserAgentInclude, userAgent) {
+				continue
+			}
 		}
 		var affinityValue string
 		var usedSource operation_setting.ChannelAffinityKeySource
 		for _, src := range rule.KeySources {
+			if src.Type == "request_header" && headerAvailable != nil && !headerAvailable(src.Key) {
+				return 0, false
+			}
 			affinityValue = extractChannelAffinityValue(c, src)
 			if affinityValue != "" {
 				usedSource = src
@@ -595,12 +605,14 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 			return 0, false
 		}
 		cache := getChannelAffinityCache()
+		lookup := cache.Get
 		if common.GetContextKeyBool(c, constant.ContextKeyRequestEstimate) {
 			if cleared := c.GetStringSlice(ginKeyChannelAffinityCleared); len(cleared) > 0 && slices.Contains(cleared, cache.FullKey(cacheKeySuffix)) {
 				return 0, false
 			}
+			lookup = cache.Peek
 		}
-		channelID, found, err := cache.Get(cacheKeySuffix)
+		channelID, found, err := lookup(cacheKeySuffix)
 		if err != nil {
 			common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", cacheKeyFull, err))
 			return 0, false

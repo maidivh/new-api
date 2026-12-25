@@ -1226,11 +1226,15 @@ type overrideHeaderCheck struct {
 }
 
 func (h *overrideHeaderCheck) canReadPath(path string) bool {
-	// A wildcard, pipe or modifier at the root can select request_headers
-	// indirectly. Only literal lookups can be verified against the envelope.
+	// Pipes and modifiers can select headers indirectly. For a simple
+	// wildcard, use the same matcher as the actual condition to check
+	// whether the root could select the request header map at all.
 	root, key, _ := strings.Cut(path, ".")
-	if strings.ContainsAny(root, `*?|\@{[`) {
+	if strings.ContainsAny(root, `|\@{[`) {
 		return false
+	}
+	if strings.ContainsAny(root, "*?") {
+		return !ojson.Get(`{"request_headers":true}`, root).Exists()
 	}
 	if root != paramOverrideContextRequestHeaders {
 		return true

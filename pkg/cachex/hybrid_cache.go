@@ -78,6 +78,10 @@ func (c *HybridCache[V]) memCache() *hot.HotCache[string, V] {
 }
 
 func (c *HybridCache[V]) Get(key string) (value V, found bool, err error) {
+	return c.get(key, false)
+}
+
+func (c *HybridCache[V]) get(key string, peek bool) (value V, found bool, err error) {
 	full := c.ns.FullKey(key)
 	if full == "" {
 		var zero V
@@ -105,6 +109,10 @@ func (c *HybridCache[V]) Get(key string) (value V, found bool, err error) {
 		return zero, false, e
 	}
 
+	if peek {
+		value, found = c.memCache().Peek(full)
+		return value, found, nil
+	}
 	return c.memCache().Get(full)
 }
 
@@ -282,4 +290,55 @@ func (c *HybridCache[V]) Algorithm() (mainCacheAlgorithm string, missingCacheAlg
 		return "redis", ""
 	}
 	return c.memCache().Algorithm()
+}
+
+// TimedValue keeps a deadline with the value in the same hot entry. hot.Peek
+// skips TTL checks, and a separate deadline map could outlive an evicted key.
+type TimedValue[V any] struct {
+	value     V
+	expiresAt time.Time
+}
+
+// TimedCodec preserves the original wire format. Redis enforces its own TTL.
+type TimedCodec[V any] struct{ ValueCodec[V] }
+
+func (c TimedCodec[V]) Encode(v TimedValue[V]) (string, error) {
+	return c.ValueCodec.Encode(v.value)
+}
+
+func (c TimedCodec[V]) Decode(s string) (TimedValue[V], error) {
+	v, err := c.ValueCodec.Decode(s)
+	return TimedValue[V]{value: v}, err
+}
+
+// PeekableHybridCache supports non-promoting reads for caches with explicit
+// per-key TTLs and no jitter or stale-while-revalidate window.
+type PeekableHybridCache[V any] struct {
+	*HybridCache[TimedValue[V]]
+}
+
+func NewPeekableHybridCache[V any](cfg HybridCacheConfig[TimedValue[V]]) *PeekableHybridCache[V] {
+	return &PeekableHybridCache[V]{NewHybridCache(cfg)}
+}
+
+func (c *PeekableHybridCache[V]) SetWithTTL(key string, v V, ttl time.Duration) error {
+	entry := TimedValue[V]{value: v}
+	if ttl != 0 {
+		entry.expiresAt = time.Now().Add(ttl)
+	}
+	return c.HybridCache.SetWithTTL(key, entry, ttl)
+}
+
+func (c *PeekableHybridCache[V]) Get(key string) (V, bool, error) {
+	entry, found, err := c.HybridCache.Get(key)
+	return entry.value, found, err
+}
+
+func (c *PeekableHybridCache[V]) Peek(key string) (V, bool, error) {
+	entry, found, err := c.get(key, true)
+	if found && !entry.expiresAt.IsZero() && time.Now().After(entry.expiresAt) {
+		var zero V
+		return zero, false, nil
+	}
+	return entry.value, found, err
 }

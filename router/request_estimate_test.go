@@ -131,6 +131,51 @@ export function parseTaskResult(){return {status:"SUCCESS"};}`
 			assert.Equal(t, 10000, start.RemainQuota-end.RemainQuota)
 		})
 	}
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+	}{
+		{"gzip", http.Header{"Content-Encoding": {"gzip"}, "Content-Length": {"67"}}},
+		{"chunked", http.Header{"Transfer-Encoding": {"chunked"}}},
+		{"forwarded", http.Header{"X-Forwarded-For": {"192.0.2.1"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, hits := estimateState(t), len(h.upstream.captured())
+			data, err := common.Marshal(gin.H{"method": "POST", "path": "/json/jobs", "body": gin.H{"prompt": "kite"}, "headers": tc.headers})
+			require.NoError(t, err)
+			q := send(requestEstimatePath, "application/json", data)
+			require.Equal(t, http.StatusUnprocessableEntity, q.Code, q.Body.String())
+			assert.Contains(t, q.Body.String(), "estimate_unsupported")
+			assert.NotContains(t, q.Body.String(), `"quota"`)
+			assert.Equal(t, before, estimateState(t))
+			assert.Len(t, h.upstream.captured(), hits)
+		})
+	}
+}
+
+func TestRequestEstimateTargetHeaders(t *testing.T) {
+	outer := httptest.NewRequest(http.MethodPost, requestEstimatePath, nil)
+	outer.Header = http.Header{"User-Agent": {"client/1"}, "Accept-Encoding": {"gzip"}, "Authorization": {"Bearer secret"}, "X-Forwarded-For": {"192.0.2.1"}, "X-Outer": {"private"}}
+	for _, tc := range []struct {
+		name            string
+		headers         http.Header
+		agent, encoding string
+	}{
+		{"client defaults", nil, "client/1", "gzip"},
+		{"explicit", http.Header{"user-agent": {"target/2"}, "accept-encoding": {"br"}}, "target/2", "br"},
+		{"explicit empty", http.Header{"User-Agent": {""}, "Accept-Encoding": {""}}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := estimateEnvelope{Method: "POST", Path: "/json/jobs", Body: common.RawMessage(`{}`), Headers: tc.headers}
+			r, status := e.request(outer)
+			require.Zero(t, status)
+			assert.Equal(t, tc.agent, r.UserAgent())
+			assert.Equal(t, tc.encoding, r.Header.Get("Accept-Encoding"))
+			for _, name := range []string{"Authorization", "X-Forwarded-For", "X-Outer"} {
+				assert.Empty(t, r.Header.Get(name))
+			}
+		})
+	}
 }
 
 func TestRequestEstimateEnvelopeLimits(t *testing.T) {
@@ -466,6 +511,88 @@ func TestRequestEstimatePrechargeParity(t *testing.T) {
 			"billing_setting.billing_expr": string(exprs),
 		}))
 	}
+	t.Run("single quota unit with a large conversion factor", func(t *testing.T) {
+		unit, prices := common.QuotaPerUnit, ratio_setting.ModelPrice2JSONString()
+		t.Cleanup(func() {
+			common.QuotaPerUnit = unit
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		})
+		for _, tc := range []struct {
+			unit          float64
+			price, amount string
+		}{
+			{1e17, "1e-17", "0.00000000000000001"},
+			{8e16, "1.25e-17", "0.0000000000000000125"},
+		} {
+			common.QuotaPerUnit = tc.unit
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"quote-image":`+tc.price+`}`))
+			before, hits := estimateState(t), len(h.upstream.captured())
+			q := h.post(t, requestEstimatePath, envelope)
+			require.Equal(t, http.StatusOK, q.status, q.body)
+			assert.JSONEq(t, `{"quota":1,"amount":"`+tc.amount+`","currency":"USD","model":"quote-image","group":"default"}`, q.body)
+			assert.Equal(t, before, estimateState(t))
+			assert.Len(t, h.upstream.captured(), hits)
+		}
+	})
+	t.Run("affinity rules only use reproducible inputs", func(t *testing.T) {
+		settings := operation_setting.GetChannelAffinitySetting()
+		saved := *settings
+		defer func() { *settings = saved }()
+		settings.Enabled = true
+		header := func(name string) operation_setting.ChannelAffinityKeySource {
+			return operation_setting.ChannelAffinityKeySource{Type: "request_header", Key: name}
+		}
+		trace := header("X-Client-Trace")
+		for _, tc := range []struct {
+			name                               string
+			sources                            []operation_setting.ChannelAffinityKeySource
+			agentFilter, explicit, unsupported bool
+		}{
+			{"credential", []operation_setting.ChannelAffinityKeySource{header("Authorization")}, false, false, true},
+			{"implicit length", []operation_setting.ChannelAffinityKeySource{header("Content-Length")}, false, false, true},
+			{"implicit encoding", []operation_setting.ChannelAffinityKeySource{header("accept-encoding")}, false, false, true},
+			{"implicit agent", []operation_setting.ChannelAffinityKeySource{header("User-Agent")}, false, false, true},
+			{"implicit agent filter", []operation_setting.ChannelAffinityKeySource{trace}, true, false, true},
+			{"explicit filter and header", []operation_setting.ChannelAffinityKeySource{header("Accept-Encoding")}, true, true, false},
+			{"earlier key wins", []operation_setting.ChannelAffinityKeySource{trace, header("Authorization")}, false, false, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rule := operation_setting.ChannelAffinityRule{Name: t.Name(), ModelRegex: []string{"^quote-image$"}, SessionMode: "off", KeySources: tc.sources,
+					ParamOverrideTemplate: map[string]any{"operations": []any{map[string]any{"mode": "set", "path": "n", "value": 3}}}}
+				if tc.agentFilter {
+					rule.UserAgentInclude = []string{"Go-http"}
+				}
+				settings.Rules = []operation_setting.ChannelAffinityRule{
+					{ModelRegex: rule.ModelRegex, PathRegex: []string{"^/v1/videos$"}, KeySources: []operation_setting.ChannelAffinityKeySource{header("Authorization")}},
+					rule,
+				}
+				headers := http.Header{"X-Client-Trace": {"trace-1"}}
+				if tc.explicit {
+					headers.Set("User-Agent", "Go-http-client/1.1")
+					headers.Set("Accept-Encoding", "gzip")
+				}
+				data, err := common.Marshal(gin.H{"method": "POST", "path": target, "body": common.RawMessage(body), "headers": headers})
+				require.NoError(t, err)
+				before, hits := estimateState(t), len(h.upstream.captured())
+				q := h.post(t, requestEstimatePath, string(data))
+				require.Equal(t, before, estimateState(t))
+				require.Len(t, h.upstream.captured(), hits)
+				if tc.unsupported {
+					require.Equal(t, http.StatusUnprocessableEntity, q.status, q.body)
+					assert.NotContains(t, q.body, `"quota"`)
+				} else {
+					require.Equal(t, http.StatusOK, q.status, q.body)
+					assert.Contains(t, q.body, `"quota":30000`)
+				}
+				start, err := model.GetTokenById(h.tokenID)
+				require.NoError(t, err)
+				live := h.post(t, target, body)
+				require.Equal(t, http.StatusOK, live.status, live.body)
+				assert.Equal(t, 30000, start.RemainQuota-int(remaining.Load()))
+				assert.Equal(t, 30000, live.quota)
+			})
+		}
+	})
 	t.Run("channel overrides cannot infer headers", func(t *testing.T) {
 		defer h.install(t, ch)
 		setPrice(t, `tier("price",fixed(0.02)) * image_count`)
@@ -502,6 +629,8 @@ func TestRequestEstimatePrechargeParity(t *testing.T) {
 			status    int
 		}{
 			{"pipe", `{"mode":"set","path":"n","value":3,"conditions":[{"path":"request_headers|authorization","mode":"prefix","value":"Bearer"}]}`, 422},
+			{"unrelated wildcard", `{"mode":"set","path":"n","value":3,"conditions":[{"path":"extra_*","mode":"full","value":"x"}]}`, 200},
+			{"matching wildcard", `{"mode":"set","path":"n","value":3,"conditions":[{"path":"*headers.authorization","mode":"prefix","value":"Bearer"}]}`, 422},
 			{"wildcard", `{"mode":"set","path":"n","value":3,"conditions":[{"path":"request_*.authorization","mode":"prefix","value":"Bearer"}]}`, 422},
 			{"copy from client", `{"mode":"copy_header","from":"User-Agent","to":"X-Source"},{"mode":"set","path":"n","value":3,"conditions":[{"path":"header_override.x-source","mode":"prefix","value":"Go-http"}]}`, 422},
 			{"unmatched operation", `{"mode":"pass_headers","value":["User-Agent"],"conditions":[{"path":"model","mode":"full","value":"other-model"}]}`, 200},

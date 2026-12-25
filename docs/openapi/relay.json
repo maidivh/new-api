@@ -361,7 +361,7 @@
                   },
                   "path": {
                     "type": "string",
-                    "description": "站内请求路径，可带查询参数，不能包含域名或认证密钥。"
+                    "description": "站内请求路径，可带查询参数，不能包含域名或认证密钥。POST 路径末尾的 :predictLongRunning 也可写为 %3ApredictLongRunning。"
                   },
                   "headers": {
                     "type": "object",
@@ -371,7 +371,7 @@
                         "type": "string"
                       }
                     },
-                    "description": "目标请求头，值为字符串数组。请提供与正式请求一致的业务请求头，尤其是插件选模型或改写参数所需的字段。Content-Type 默认为 application/json。认证、Cookie 和来源地址等请求头不会传入。普通请求按原始正文的字节数重建 Content-Length。计价或渠道覆盖规则依赖该头时，请仅为未压缩、非分块的定长请求显式提供 Content-Length，数值会重新计算。规则依赖 User-Agent 或 Accept-Encoding 时也需显式提供。"
+                    "description": "目标请求头，值为字符串数组。请提供与正式请求一致的业务请求头。Content-Type 默认为 application/json。认证信息、Cookie 和来源地址不会转发。任务请求解码时，未指定的 User-Agent 和 Accept-Encoding 沿用外层请求的值。若计价、渠道亲和或参数覆盖规则依赖这两个头，请显式提供。Content-Length 按目标正文的字节数重新计算。规则依赖该头时，请仅为未压缩、非分块的定长请求显式提供。"
                   },
                   "body": {
                     "description": "原请求的 JSON 值，与 body_base64 二选一。格式由目标接口校验，原生插件可接受数组和 +json 媒体类型。需要精确保留原始字节时请使用 body_base64。"
@@ -473,7 +473,7 @@
             "description": "不支持的请求格式。"
           },
           "422": {
-            "description": "暂不支持此操作的试算，或计价、渠道参数覆盖依赖无法还原的请求头。"
+            "description": "暂不支持此操作，或计价、渠道亲和、参数覆盖依赖无法还原的请求头。任务解码需要完整的请求头，目标请求显式携带压缩、分块传输或来源地址等无法还原的头时，试算也会返回 422，不提供额度。"
           },
           "429": {
             "description": "超过试算频率限制。"

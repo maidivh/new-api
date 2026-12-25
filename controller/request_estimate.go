@@ -36,7 +36,7 @@ func EstimateRequest(c *gin.Context, headerAvailable func(string) bool) (*Reques
 		return nil, http.StatusBadRequest
 	}
 	_, endpoint := c.Get(jsplugin.ContextKeyPinnedEndpoint)
-	if !endpoint && (c.Request.URL.Path == "/v1/images/generations" || c.Request.URL.Path == "/v1/images/edits") {
+	if !endpoint && c.Request.Method == http.MethodPost && (c.Request.URL.Path == "/v1/images/generations" || c.Request.URL.Path == "/v1/images/edits") {
 		steps, record, ingressErr := requestplugin.Ingress(c, types.RelayFormatOpenAIImage)
 		if ingressErr != nil {
 			return nil, ingressErr.StatusCode
@@ -102,8 +102,13 @@ func nominalEstimate(info *relaycommon.RelayInfo, quota int) (*RequestEstimate, 
 	if err != nil {
 		return nil, http.StatusInternalServerError
 	}
+	// DivRound counts fractional places. Allow for leading zeros so even
+	// a single quota unit retains the normal division precision.
+	unit := decimal.NewFromFloat(common.QuotaPerUnit)
+	precision := int32(decimal.DivisionPrecision) + max(0, int32(unit.NumDigits())+unit.Exponent()-1)
+	amount := decimal.NewFromInt(int64(quota)).DivRound(unit, precision)
 	return &RequestEstimate{
-		Quota: quota, Amount: decimal.NewFromInt(int64(quota)).Div(decimal.NewFromFloat(common.QuotaPerUnit)).String(),
+		Quota: quota, Amount: amount.String(),
 		Currency: "USD", Model: info.OriginModelName, Group: info.UsingGroup,
 	}, http.StatusOK
 }

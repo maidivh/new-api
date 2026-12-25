@@ -28,35 +28,72 @@ import (
 // The envelope follows Yasin-cxh's proposal in #8209. Only the outer
 // request authenticates. The inner request never enters the relay router.
 type estimateEnvelope struct {
-	Method      string            `json:"method"`
-	Path        string            `json:"path"`
-	Headers     http.Header       `json:"headers"`
-	Body        common.RawMessage `json:"body"`
-	BodyBase64  *string           `json:"body_base64"`
-	fixedLength bool
+	Method        string            `json:"method"`
+	Path          string            `json:"path"`
+	Headers       http.Header       `json:"headers"`
+	Body          common.RawMessage `json:"body"`
+	BodyBase64    *string           `json:"body_base64"`
+	targetHeaders estimateHeaders
+}
+
+// Separate declared pricing inputs from the HTTP defaults a target handler
+// sees. Rules must never infer transport details from the wrapper.
+type estimateHeaders struct {
+	fixedLength, explicitAgent, explicitEncoding bool
+	incomplete                                   bool
+}
+
+func (h estimateHeaders) available(key string) bool {
+	key = strings.ToLower(strings.TrimSpace(key))
+	switch key {
+	case "content-length":
+		return h.fixedLength
+	case "user-agent":
+		return h.explicitAgent
+	case "accept-encoding":
+		return h.explicitEncoding
+	}
+	return !excludedEstimateHeader(key)
+}
+
+func estimateCredentialHeader(key string) bool {
+	switch key {
+	case "authorization", "proxy-authorization", "api-key", "x-api-key", "x-goog-api-key", "mj-api-secret", "cookie":
+		return true
+	}
+	return false
 }
 
 // excludedEstimateHeader receives a lowercase name. The same list guards
 // both the inner request and expressions reading its headers at runtime.
 func excludedEstimateHeader(key string) bool {
 	switch key {
-	case "authorization", "proxy-authorization", "api-key", "x-api-key", "x-goog-api-key", "mj-api-secret", "cookie", "host",
+	case "host",
 		"connection", "upgrade", "content-encoding", "transfer-encoding", "forwarded", "x-real-ip", "x-client-ip", "cf-connecting-ip", "true-client-ip":
 		return true
 	}
-	return strings.HasPrefix(key, "x-forwarded-") || strings.HasPrefix(key, "sec-websocket-")
+	return estimateCredentialHeader(key) || strings.HasPrefix(key, "x-forwarded-") || strings.HasPrefix(key, "sec-websocket-")
 }
 
 func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 	target, err := url.ParseRequestURI(e.Path)
 	if err != nil || !strings.HasPrefix(e.Path, "/") || target.IsAbs() || target.Host != "" ||
 		path.Clean(target.Path) != strings.TrimSuffix(target.Path, "/") || strings.ContainsAny(e.Path, "#\\") ||
-		strings.ContainsAny(target.Path, "\x00\r\n\\") || target.RawPath != "" {
+		strings.ContainsAny(target.Path, "\x00\r\n\\") {
 		return nil, http.StatusBadRequest
+	}
+	// Veo clients may escape the action delimiter. Keep the entire prefix
+	// literal so an encoded separator cannot change the matched route.
+	if target.RawPath != "" {
+		prefix, ok := strings.CutSuffix(target.Path, ":predictLongRunning")
+		if e.Method != http.MethodPost || !ok ||
+			(target.RawPath != prefix+"%3ApredictLongRunning" && target.RawPath != prefix+"%3apredictLongRunning") {
+			return nil, http.StatusBadRequest
+		}
 	}
 	if (e.Method != http.MethodPost && e.Method != http.MethodPut && e.Method != http.MethodPatch) ||
 		(e.Method == http.MethodPost && strings.TrimSuffix(target.Path, "/") == requestEstimatePath) ||
-		(strings.HasPrefix(target.Path, "/v1beta/models/") && !strings.HasSuffix(target.Path, ":predictLongRunning")) {
+		(e.Method == http.MethodPost && strings.HasPrefix(target.Path, "/v1beta/models/") && !strings.HasSuffix(target.Path, ":predictLongRunning")) {
 		return nil, http.StatusUnprocessableEntity
 	}
 	query, err := url.ParseQuery(target.RawQuery)
@@ -78,7 +115,7 @@ func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 	}
 	header := make(http.Header)
 	seen := make(map[string]bool, len(e.Headers))
-	var explicitLength, encoded bool
+	var explicitLength, encoded, incomplete bool
 	for name, values := range e.Headers {
 		key := strings.ToLower(name)
 		if !httpguts.ValidHeaderFieldName(name) || seen[key] {
@@ -99,6 +136,11 @@ func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 			encoded = true
 		}
 		if excludedEstimateHeader(key) {
+			// Gateway credentials are absent from the target handler on
+			// submission too. Other excluded headers cannot be reproduced.
+			if !estimateCredentialHeader(key) {
+				incomplete = true
+			}
 			continue
 		}
 		for _, value := range values {
@@ -131,7 +173,19 @@ func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 	}
 	// Model normal HTTP delivery for native decoders. Pricing rules need
 	// explicit confirmation of fixed-length transport. Never trust the supplied count.
-	e.fixedLength = explicitLength && !encoded
+	e.targetHeaders = estimateHeaders{
+		fixedLength:      explicitLength && !encoded,
+		explicitAgent:    strings.TrimSpace(header.Get("User-Agent")) != "",
+		explicitEncoding: strings.TrimSpace(header.Get("Accept-Encoding")) != "",
+		incomplete:       incomplete,
+	}
+	// A client commonly sets these automatically on both HTTP requests.
+	// Never inherit authentication, proxy or arbitrary business headers.
+	for _, name := range []string{"User-Agent", "Accept-Encoding"} {
+		if !seen[strings.ToLower(name)] && outer.Header.Get(name) != "" {
+			header.Set(name, outer.Header.Get(name))
+		}
+	}
 	if !encoded {
 		header.Set("Content-Length", strconv.Itoa(len(body)))
 	}
@@ -145,10 +199,10 @@ func (e *estimateEnvelope) request(outer *http.Request) (*http.Request, int) {
 type estimateContextKey struct{}
 
 type estimateContext struct {
-	outer       *gin.Context
-	quote       *controller.RequestEstimate
-	pricing     bool
-	fixedLength bool
+	outer   *gin.Context
+	quote   *controller.RequestEstimate
+	pricing bool
+	headers estimateHeaders
 }
 
 // Only the typed quote leaves the private router. Validation, plugin and
@@ -177,7 +231,7 @@ func requestEstimateHandler() gin.HandlerFunc {
 			estimateError(c, status, false)
 			return
 		}
-		state := &estimateContext{outer: c, fixedLength: envelope.fixedLength}
+		state := &estimateContext{outer: c, headers: envelope.targetHeaders}
 		req = req.WithContext(context.WithValue(req.Context(), estimateContextKey{}, state))
 		writer := newGatedResponseWriter(c.Writer)
 		routes.ServeHTTP(writer, req)
@@ -214,6 +268,14 @@ func estimateRouter() *gin.Engine {
 		c.Keys = maps.Clone(state.outer.Keys)
 		c.Set(common.KeyRequestBody, nil)
 		common.SetContextKey(c, constant.ContextKeyRequestEstimate, true)
+		// Affinity can select a group or rewrite parameters before pricing.
+		common.SetContextKey(c, constant.ContextKeyEstimateHeaderAvailable, func(name string) bool {
+			if state.headers.available(name) {
+				return true
+			}
+			c.AbortWithStatus(http.StatusUnprocessableEntity)
+			return false
+		})
 		defer func() {
 			if c.Request.MultipartForm != nil {
 				_ = c.Request.MultipartForm.RemoveAll()
@@ -224,16 +286,7 @@ func estimateRouter() *gin.Engine {
 	quote := func(c *gin.Context) {
 		state := c.Request.Context().Value(estimateContextKey{}).(*estimateContext)
 		state.pricing = true
-		result, status := controller.EstimateRequest(c, func(key string) bool {
-			switch key {
-			case "content-length":
-				return state.fixedLength
-			case "user-agent", "accept-encoding":
-				// The HTTP client may add these without the caller's knowledge.
-				return c.GetHeader(key) != ""
-			}
-			return !excludedEstimateHeader(key)
-		})
+		result, status := controller.EstimateRequest(c, state.headers.available)
 		state.quote = result
 		c.Status(status)
 	}
@@ -241,10 +294,10 @@ func estimateRouter() *gin.Engine {
 	engine.RedirectTrailingSlash = false
 	host := engine.Group("", prepare, middleware.BodyStorageCleanup())
 	for _, target := range []string{"/v1/images/generations", "/v1/images/edits", "/v1/videos"} {
-		host.POST(target, middleware.RouteTaskPluginEndpoint(), middleware.PrepareTaskPluginEndpoint(), middleware.Distribute(), quote)
+		host.POST(target, middleware.RouteTaskPluginEndpoint(), requireEstimateTaskHeaders, middleware.PrepareTaskPluginEndpoint(), middleware.Distribute(), quote)
 	}
-	host.POST("/v1/video/generations", middleware.PinTaskPluginEndpoint(), middleware.PrepareTaskPluginEndpoint(), middleware.Distribute(), quote)
-	host.POST("/v1/tasks/:key", middleware.PrepareTaskPluginSubmit(), middleware.Distribute(), quote)
+	host.POST("/v1/video/generations", middleware.PinTaskPluginEndpoint(), requireEstimateTaskHeaders, middleware.PrepareTaskPluginEndpoint(), middleware.Distribute(), quote)
+	host.POST("/v1/tasks/:key", requireEstimateTaskHeaders, middleware.PrepareTaskPluginSubmit(), middleware.Distribute(), quote)
 	// Preserve the two independent route trees used in production. In
 	// particular a native /v1/tasks/:s2/... must not conflict with /:key.
 	var mu sync.Mutex
@@ -270,11 +323,26 @@ func estimateRouter() *gin.Engine {
 	return engine
 }
 
+// Task handlers can inspect the entire header map during decoding. If we had
+// to discard transport headers, stop before decoding. Ordinary images only
+// need the individual headers their pricing and routing rules actually read.
+func requireEstimateTaskHeaders(c *gin.Context) {
+	state := c.Request.Context().Value(estimateContextKey{}).(*estimateContext)
+	if !state.headers.incomplete {
+		return
+	}
+	_, pinned := c.Get(jsplugin.ContextKeyPinnedEndpoint)
+	if !pinned && c.Request.Method == http.MethodPost && (c.Request.URL.Path == "/v1/images/generations" || c.Request.URL.Path == "/v1/images/edits") {
+		return
+	}
+	c.AbortWithStatus(http.StatusUnprocessableEntity)
+}
+
 func nativeEstimateRouter(generation *jsplugin.RoutingGeneration, prepare, quote gin.HandlerFunc) *gin.Engine {
 	engine := gin.New()
 	engine.RedirectTrailingSlash = false
 	engine.NoRoute(func(c *gin.Context) { c.AbortWithStatus(http.StatusUnprocessableEntity) })
-	native := engine.Group("", prepare, middleware.BodyStorageCleanup())
+	native := engine.Group("", prepare, middleware.BodyStorageCleanup(), requireEstimateTaskHeaders)
 	for _, group := range generation.RouteGroups() {
 		first := group.Bindings[0]
 		submit := slices.ContainsFunc(group.Bindings, func(b jsplugin.RouteBinding) bool {
